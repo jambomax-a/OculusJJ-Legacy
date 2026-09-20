@@ -213,7 +213,8 @@ public class BrowserController extends JFrame {
                     // HOROS-20240407準拠: 各メニュー項目を個別に無効化（JMenu.setEnabledだけでは不十分な場合の対策）
                     for (int i = 0; i < viewer3DMenu.getMenuComponentCount(); i++) {
                         java.awt.Component comp = viewer3DMenu.getMenuComponent(i);
-                        if (comp instanceof javax.swing.JMenuItem menuItem) {
+                        if (comp instanceof javax.swing.JMenuItem) {
+                            javax.swing.JMenuItem menuItem = (javax.swing.JMenuItem) comp;
                             menuItem.setEnabled(false);
                         }
                     }
@@ -222,7 +223,8 @@ public class BrowserController extends JFrame {
         }
 
         // MainMenuBarにも通知（MainMenuBarを使用している場合）
-        if (getJMenuBar() instanceof MainMenuBar mainMenuBar) {
+        if (getJMenuBar() instanceof MainMenuBar) {
+            MainMenuBar mainMenuBar = (MainMenuBar) getJMenuBar();
             mainMenuBar.updateForViewType(viewType);
         }
     }
@@ -9248,7 +9250,8 @@ public class BrowserController extends JFrame {
                 "Move to Trash", javax.swing.JOptionPane.YES_NO_OPTION);
         if (result == javax.swing.JOptionPane.YES_OPTION) {
             for (Object obj : selected) {
-                if (obj instanceof String path) {
+                if (obj instanceof String) {
+                    String path = (String) obj;
                     File f = new File(path);
                     if (f.exists())
                         f.delete();
@@ -9262,8 +9265,10 @@ public class BrowserController extends JFrame {
         java.util.List<Object> result = new java.util.ArrayList<>();
         for (javax.swing.JButton cell : getMatrix().selectedCells()) {
             Object prop = cell.getClientProperty("path");
-            if (prop instanceof String p)
+            if (prop instanceof String) {
+                String p = (String) prop;
                 result.add(p);
+            }
         }
         return result;
     }
@@ -9272,7 +9277,8 @@ public class BrowserController extends JFrame {
         BrowserController bc = BrowserController.currentBrowser();
         if (bc != null) {
             javax.swing.JButton activeCell = bc.getMatrix().selectedCell();
-            if (activeCell != null && activeCell.getClientProperty("viewer") instanceof ViewerController vc) {
+            if (activeCell != null && activeCell.getClientProperty("viewer") instanceof ViewerController) {
+                ViewerController vc = (ViewerController) activeCell.getClientProperty("viewer");
                 return vc.getImageView();
             }
         }

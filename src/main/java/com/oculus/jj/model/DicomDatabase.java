@@ -491,128 +491,116 @@ public class DicomDatabase {
     private void createTables() throws SQLException {
         try (Statement stmt = sqliteConnection.createStatement()) {
             // Studyテーブル
-            stmt.execute("""
-                        CREATE TABLE IF NOT EXISTS Study (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            studyInstanceUID TEXT UNIQUE,
-                            name TEXT,
-                            patientID TEXT,
-                            patientUID TEXT,
-                            patientBirthDate TEXT,
-                            patientSex TEXT,
-                            studyName TEXT,
-                            modality TEXT,
-                            date TEXT,
-                            dateAdded TEXT,
-                            numberOfImages INTEGER DEFAULT 0,
-                            comment TEXT,
-                            accessionNumber TEXT,
-                            referringPhysician TEXT,
-                            performingPhysician TEXT,
-                            institutionName TEXT,
-                            studyID TEXT,
-                            hidden INTEGER DEFAULT 0
-                        )
-                    """);
+            stmt.execute("CREATE TABLE IF NOT EXISTS Study (" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                    "studyInstanceUID TEXT UNIQUE, " +
+                    "name TEXT, " +
+                    "patientID TEXT, " +
+                    "patientUID TEXT, " +
+                    "patientBirthDate TEXT, " +
+                    "patientSex TEXT, " +
+                    "studyName TEXT, " +
+                    "modality TEXT, " +
+                    "date TEXT, " +
+                    "dateAdded TEXT, " +
+                    "numberOfImages INTEGER DEFAULT 0, " +
+                    "comment TEXT, " +
+                    "accessionNumber TEXT, " +
+                    "referringPhysician TEXT, " +
+                    "performingPhysician TEXT, " +
+                    "institutionName TEXT, " +
+                    "studyID TEXT, " +
+                    "hidden INTEGER DEFAULT 0" +
+                    ")");
 
             // Seriesテーブル
-            stmt.execute("""
-                        CREATE TABLE IF NOT EXISTS Series (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            seriesInstanceUID TEXT UNIQUE,
-                            studyId INTEGER,
-                            name TEXT,
-                            seriesDescription TEXT,
-                            modality TEXT,
-                            date TEXT,
-                            dateAdded TEXT,
-                            numberOfImages INTEGER DEFAULT 0,
-                            seriesNumber INTEGER,
-                            seriesSOPClassUID TEXT,
-                            windowLevel REAL,
-                            windowWidth REAL,
-                            FOREIGN KEY (studyId) REFERENCES Study(id)
-                        )
-                    """);
+            stmt.execute("CREATE TABLE IF NOT EXISTS Series (" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                    "seriesInstanceUID TEXT UNIQUE, " +
+                    "studyId INTEGER, " +
+                    "name TEXT, " +
+                    "seriesDescription TEXT, " +
+                    "modality TEXT, " +
+                    "date TEXT, " +
+                    "dateAdded TEXT, " +
+                    "numberOfImages INTEGER DEFAULT 0, " +
+                    "seriesNumber INTEGER, " +
+                    "seriesSOPClassUID TEXT, " +
+                    "windowLevel REAL, " +
+                    "windowWidth REAL, " +
+                    "FOREIGN KEY (studyId) REFERENCES Study(id)" +
+                    ")");
 
             // Imageテーブル
-            stmt.execute("""
-                        CREATE TABLE IF NOT EXISTS Image (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            sopInstanceUID TEXT UNIQUE,
-                            seriesId INTEGER,
-                            pathNumber INTEGER,
-                            pathString TEXT,
-                            completePath TEXT,
-                            inDatabaseFolder INTEGER DEFAULT 1,
-                            instanceNumber INTEGER,
-                            numberOfFrames INTEGER DEFAULT 1,
-                            frameID INTEGER,
-                            date TEXT,
-                            modality TEXT,
-                            fileType TEXT,
-                            height INTEGER,
-                            width INTEGER,
-                            sliceThickness REAL,
-                            spacingBetweenSlices REAL,
-                            pixelSpacingX REAL,
-                            pixelSpacingY REAL,
-                            sliceLocation REAL,
-                           patientName TEXT,
-                           studyDate TEXT,
-                           seriesDate TEXT,
-                           acquisitionDate TEXT,
-                           manufacturerModelString TEXT,
-                           deviceSerialNumber TEXT,
-                           kvp REAL,
-                           ma REAL,
-                           tr REAL,
-                           te REAL,
-                           dynamicRange TEXT,
-                           frequency TEXT,
-                           FOREIGN KEY (seriesId) REFERENCES Series(id)
-                       )
-                    """);
+            stmt.execute("CREATE TABLE IF NOT EXISTS Image (" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                    "sopInstanceUID TEXT UNIQUE, " +
+                    "seriesId INTEGER, " +
+                    "pathNumber INTEGER, " +
+                    "pathString TEXT, " +
+                    "completePath TEXT, " +
+                    "inDatabaseFolder INTEGER DEFAULT 1, " +
+                    "instanceNumber INTEGER, " +
+                    "numberOfFrames INTEGER DEFAULT 1, " +
+                    "frameID INTEGER, " +
+                    "date TEXT, " +
+                    "modality TEXT, " +
+                    "fileType TEXT, " +
+                    "height INTEGER, " +
+                    "width INTEGER, " +
+                    "sliceThickness REAL, " +
+                    "spacingBetweenSlices REAL, " +
+                    "pixelSpacingX REAL, " +
+                    "pixelSpacingY REAL, " +
+                    "sliceLocation REAL, " +
+                    "patientName TEXT, " +
+                    "studyDate TEXT, " +
+                    "seriesDate TEXT, " +
+                    "acquisitionDate TEXT, " +
+                    "manufacturerModelString TEXT, " +
+                    "deviceSerialNumber TEXT, " +
+                    "kvp REAL, " +
+                    "ma REAL, " +
+                    "tr REAL, " +
+                    "te REAL, " +
+                    "dynamicRange TEXT, " +
+                    "frequency TEXT, " +
+                    "FOREIGN KEY (seriesId) REFERENCES Series(id)" +
+                    ")");
 
             // Albumテーブル
-            stmt.execute("""
-                        CREATE TABLE IF NOT EXISTS Album (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            name TEXT,
-                            smartAlbum INTEGER DEFAULT 0,
-                            predicate TEXT,
-                            dateAdded TEXT
-                        )
-                    """);
+            stmt.execute("CREATE TABLE IF NOT EXISTS Album (" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                    "name TEXT, " +
+                    "smartAlbum INTEGER DEFAULT 0, " +
+                    "predicate TEXT, " +
+                    "dateAdded TEXT" +
+                    ")");
 
             // Album-Study関連テーブル
-            stmt.execute("""
-                        CREATE TABLE IF NOT EXISTS AlbumStudy (
-                            albumId INTEGER,
-                            studyId INTEGER,
-                            PRIMARY KEY (albumId, studyId),
-                            FOREIGN KEY (albumId) REFERENCES Album(id),
-                            FOREIGN KEY (studyId) REFERENCES Study(id)
-                        )
-                    """);
+            stmt.execute("CREATE TABLE IF NOT EXISTS AlbumStudy (" +
+                    "albumId INTEGER, " +
+                    "studyId INTEGER, " +
+                    "PRIMARY KEY (albumId, studyId), " +
+                    "FOREIGN KEY (albumId) REFERENCES Album(id), " +
+                    "FOREIGN KEY (studyId) REFERENCES Study(id)" +
+                    ")");
 
             // ROIテーブル
-            stmt.execute("""
-                        CREATE TABLE IF NOT EXISTS ROI (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            sopInstanceUID TEXT,
-                            frame INTEGER,
-                            type TEXT,
-                            points TEXT,
-                            name TEXT,
-                            color INTEGER,
-                            thickness REAL,
-                            pixelSpacingX REAL,
-                            pixelSpacingY REAL,
-                            textBoxOffsetX REAL DEFAULT 0,
-                            textBoxOffsetY REAL DEFAULT 0
-                        )
-                    """);
+            stmt.execute("CREATE TABLE IF NOT EXISTS ROI (" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                    "sopInstanceUID TEXT, " +
+                    "frame INTEGER, " +
+                    "type TEXT, " +
+                    "points TEXT, " +
+                    "name TEXT, " +
+                    "color INTEGER, " +
+                    "thickness REAL, " +
+                    "pixelSpacingX REAL, " +
+                    "pixelSpacingY REAL, " +
+                    "textBoxOffsetX REAL DEFAULT 0, " +
+                    "textBoxOffsetY REAL DEFAULT 0" +
+                    ")");
 
             // 旧バージョンからのマイグレーション用（カラムがない場合は追加）
             try {
@@ -1428,23 +1416,19 @@ public class DicomDatabase {
         // StudyをINSERT OR REPLACE (既存IDがある場合はそれを使用)
         String sql;
         if (studyDbId != -1) {
-            sql = """
-                        INSERT OR REPLACE INTO Study
-                        (id, studyInstanceUID, name, patientID, patientUID, patientBirthDate, patientSex,
-                         studyName, modality, date, dateAdded,
-                         numberOfImages, comment, accessionNumber, referringPhysician,
-                         performingPhysician, institutionName, studyID, hidden)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """;
+            sql = "INSERT OR REPLACE INTO Study " +
+                    "(id, studyInstanceUID, name, patientID, patientUID, patientBirthDate, patientSex, " +
+                    "studyName, modality, date, dateAdded, " +
+                    "numberOfImages, comment, accessionNumber, referringPhysician, " +
+                    "performingPhysician, institutionName, studyID, hidden) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         } else {
-            sql = """
-                        INSERT OR REPLACE INTO Study
-                        (studyInstanceUID, name, patientID, patientUID, patientBirthDate, patientSex,
-                         studyName, modality, date, dateAdded,
-                         numberOfImages, comment, accessionNumber, referringPhysician,
-                         performingPhysician, institutionName, studyID, hidden)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """;
+            sql = "INSERT OR REPLACE INTO Study " +
+                    "(studyInstanceUID, name, patientID, patientUID, patientBirthDate, patientSex, " +
+                    "studyName, modality, date, dateAdded, " +
+                    "numberOfImages, comment, accessionNumber, referringPhysician, " +
+                    "performingPhysician, institutionName, studyID, hidden) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         }
 
         try (PreparedStatement pstmt = sqliteConnection.prepareStatement(sql)) {
@@ -1521,19 +1505,15 @@ public class DicomDatabase {
 
         String sql;
         if (seriesDbId != -1) {
-            sql = """
-                        INSERT OR REPLACE INTO Series
-                        (id, seriesInstanceUID, studyId, name, seriesDescription, modality, date, dateAdded,
-                         numberOfImages, seriesNumber, seriesSOPClassUID, windowLevel, windowWidth)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """;
+            sql = "INSERT OR REPLACE INTO Series " +
+                    "(id, seriesInstanceUID, studyId, name, seriesDescription, modality, date, dateAdded, " +
+                    "numberOfImages, seriesNumber, seriesSOPClassUID, windowLevel, windowWidth) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         } else {
-            sql = """
-                        INSERT OR REPLACE INTO Series
-                        (seriesInstanceUID, studyId, name, seriesDescription, modality, date, dateAdded,
-                         numberOfImages, seriesNumber, seriesSOPClassUID, windowLevel, windowWidth)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """;
+            sql = "INSERT OR REPLACE INTO Series " +
+                    "(seriesInstanceUID, studyId, name, seriesDescription, modality, date, dateAdded, " +
+                    "numberOfImages, seriesNumber, seriesSOPClassUID, windowLevel, windowWidth) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         }
 
         try (PreparedStatement pstmt = sqliteConnection.prepareStatement(sql)) {
@@ -1588,12 +1568,10 @@ public class DicomDatabase {
      * Imageを保存
      */
     public void saveImage(DicomImage image, int seriesDbId) throws SQLException {
-        String sql = """
-                    INSERT OR REPLACE INTO Image
-                    (sopInstanceUID, seriesId, pathNumber, pathString, completePath, inDatabaseFolder, instanceNumber,
-                     numberOfFrames, frameID, date, modality, fileType, height, width, sliceThickness, spacingBetweenSlices, pixelSpacingX, pixelSpacingY, sliceLocation, patientName, studyDate, seriesDate, acquisitionDate, manufacturerModelString, deviceSerialNumber, kvp, ma, tr, te, dynamicRange, frequency)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """;
+        String sql = "INSERT OR REPLACE INTO Image " +
+                "(sopInstanceUID, seriesId, pathNumber, pathString, completePath, inDatabaseFolder, instanceNumber, " +
+                "numberOfFrames, frameID, date, modality, fileType, height, width, sliceThickness, spacingBetweenSlices, pixelSpacingX, pixelSpacingY, sliceLocation, patientName, studyDate, seriesDate, acquisitionDate, manufacturerModelString, deviceSerialNumber, kvp, ma, tr, te, dynamicRange, frequency) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
         // System.out.println(">>> SQL Save Image (Write) [" + sqliteDatabasePath + "]
         // SOP: " + image.getSopInstanceUID());

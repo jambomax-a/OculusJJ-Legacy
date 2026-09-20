@@ -56,7 +56,7 @@ public class AlbumRuleEngine {
             try { double da = a instanceof Number ? ((Number)a).doubleValue() : Double.parseDouble(a.toString());
                   double db = b instanceof Number ? ((Number)b).doubleValue() : Double.parseDouble(b.toString());
                   return Double.compare(da, db); } catch (NumberFormatException ignored) {}
-            if (a instanceof String sa && b instanceof String sb) return sa.compareToIgnoreCase(sb);
+            if (a instanceof String && b instanceof String) return ((String) a).compareToIgnoreCase((String) b);
             if (a == null && b == null) return 0; if (a == null) return -1; if (b == null) return 1;
             return a.toString().compareToIgnoreCase(b.toString());
         }
@@ -115,7 +115,7 @@ public class AlbumRuleEngine {
         List<String> parts = new ArrayList<>(); int d=0; StringBuilder sb=new StringBuilder();
         for(int i=0;i<s.length();i++){char c=s.charAt(i); if(c=='('){d++;sb.append(c);}else if(c==')'){d--;sb.append(c);}
             else if(c=='O'&&i+1<s.length()&&s.charAt(i+1)=='R'&&d==0){parts.add(sb.toString());sb.setLength(0);i++;}else sb.append(c);}
-        if(sb.length()>0) parts.add(sb.toString()); return parts.isEmpty()?List.of(s):parts; }
+        if(sb.length()>0) parts.add(sb.toString()); return parts.isEmpty()?Collections.singletonList(s):parts; }
 
     private static RuleBlock parseConditionGroup(String g) {
         if(g==null||g.trim().isEmpty()) return new RuleBlock(); RuleBlock b=new RuleBlock();
@@ -127,7 +127,7 @@ public class AlbumRuleEngine {
         List<String> parts=new ArrayList<>(); int d=0; StringBuilder sb=new StringBuilder();
         for(int i=0;i<s.length();i++){char c=s.charAt(i); if(c=='('){d++;sb.append(c);}else if(c==')'){d--;sb.append(c);}
             else if(c=='A'&&i+2<s.length()&&s.charAt(i+1)=='N'&&s.charAt(i+2)=='D'&&d==0){parts.add(sb.toString());sb.setLength(0);i+=2;}else sb.append(c);}
-        if(sb.length()>0) parts.add(sb.toString()); return parts.isEmpty()?List.of(s):parts; }
+        if(sb.length()>0) parts.add(sb.toString()); return parts.isEmpty()?Collections.singletonList(s):parts; }
 
     private static RuleCondition parseCondition(String cond) {
         if(cond==null||cond.trim().isEmpty()) return null; String t=cond.trim(); int idx=-1; String opStr="";

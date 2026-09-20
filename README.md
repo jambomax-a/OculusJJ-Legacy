@@ -36,9 +36,12 @@ HOROS-20240407のソースコードを詳細に解析し、Java Swingへの移�
 
 ## システム要件
 
-- Java 21以上
-- Windows 10/11、macOS、Linux
-- **推奨：ホイール付き3ボタンマウス**（3D操作に必須）
+- **Legacy Edition (Java 8 互換)**:
+  - macOS: OS X 10.9 Mavericks、10.10 Yosemite、10.12 Sierra、10.15 Catalina、およびそれ以降
+  - Windows: Windows 7 / 8.1 / 10 / 11
+  - Linux: 主要ディストリビューション
+  - **※ JRE同梱パッケージを使用する場合は、端末へのJavaインストールは不要です。**
+- 推奨：ホイール付きマウス（スライススクロール・WL/WW調整用）
 
 ## 操作方法 (3D Viewer)
 
@@ -85,6 +88,28 @@ HOROS-20240407のソースコードを詳細に解析し、Java Swingへの移�
 ```bash
 java -jar build/libs/OculusJJ-1.0.0.jar
 ```
+
+### macOS用 スタンドアロンアプリ（.app）の作成（JRE同梱）
+
+職場などのMac（OS X 10.9 Mavericks 〜 macOS 10.15 Catalinaなど）へ配布するための、Java事前インストール不要な `.app` バンドルを作成できます：
+
+```powershell
+# Windows (PowerShell) で作成する場合
+.\package-mac-app.ps1
+```
+
+```bash
+# macOS / Linux で作成する場合
+./package-mac-app.sh
+```
+
+実行後、`dist/` フォルダ内に以下が生成されます：
+- `dist/OculusJJ-Legacy.app`（Mac用アプリケーションバンドル本体）
+- `dist/OculusJJ-Legacy-macOS.tar.gz`（Mac配布用アーカイブ：展開して「アプリケーション」フォルダへドラッグ＆ドロップ）
+- `dist/OculusJJ-Legacy-macOS.zip`（ZIP形式）
+
+#### Macでの初回起動時の注意点
+未署名アプリのセキュリティ警告（「開発元が未確認のため開けません」）が表示された場合は、アプリアイコンを **`Control` キーを押しながらクリック（または右クリック）して「開く」** を選択し、ダイアログで「開く」をクリックしてください。
 
 ## プロジェクト構造
 

@@ -253,11 +253,14 @@ public class DicomFileImporter {
      */
     private String getTransferSyntaxName(String uid) {
         if (uid == null) return "Unknown";
-        return switch (uid) {
-            case "1.2.840.10008.1.2.1" -> "Explicit VR Little Endian";
-            case "1.2.840.10008.1.2"   -> "Implicit VR Little Endian";
-            default                      -> "Other (" + uid.substring(0, Math.min(uid.length(), 20)) + ")";
-        };
+        switch (uid) {
+            case "1.2.840.10008.1.2.1":
+                return "Explicit VR Little Endian";
+            case "1.2.840.10008.1.2":
+                return "Implicit VR Little Endian";
+            default:
+                return "Other (" + uid.substring(0, Math.min(uid.length(), 20)) + ")";
+        }
     }
 
     /**

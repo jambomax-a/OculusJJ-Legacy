@@ -196,7 +196,11 @@ public class MainMenuBar extends JMenuBar {
     private DCMView getActiveDCMView() {
         BrowserController bc = BrowserController.currentBrowser();
         if (bc != null) { JButton activeCell = bc.getMatrix().selectedCell();
-            if (activeCell != null && activeCell.getClientProperty("viewer") instanceof ViewerController vc) return vc.getImageView(); }
+            if (activeCell != null && activeCell.getClientProperty("viewer") instanceof ViewerController) {
+                ViewerController vc = (ViewerController) activeCell.getClientProperty("viewer");
+                return vc.getImageView();
+            }
+        }
         List<ViewerController> viewers = ViewerController.getDisplayedViewers();
         return (!viewers.isEmpty()) ? viewers.get(viewers.size() - 1).getImageView() : null;
     }

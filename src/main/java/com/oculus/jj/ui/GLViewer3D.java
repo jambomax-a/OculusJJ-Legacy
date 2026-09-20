@@ -1018,7 +1018,7 @@ public class GLViewer3D extends AWTGLCanvas {
             throw new Exception("Vertex shader compile error: " + log);
         }
         String vLog = GL33.glGetShaderInfoLog(v);
-        if (!vLog.isBlank()) {
+        if (!vLog.trim().isEmpty()) {
             /* suppress */ }
 
         int f = GL33.glCreateShader(GL33.GL_FRAGMENT_SHADER);
@@ -1031,7 +1031,7 @@ public class GLViewer3D extends AWTGLCanvas {
             throw new Exception("Fragment shader compile error: " + log);
         }
         String fLog = GL33.glGetShaderInfoLog(f);
-        if (!fLog.isBlank()) {
+        if (!fLog.trim().isEmpty()) {
             /* suppress */ }
 
         int p = GL33.glCreateProgram();

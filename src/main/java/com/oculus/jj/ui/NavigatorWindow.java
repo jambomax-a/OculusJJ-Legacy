@@ -218,7 +218,8 @@ public class NavigatorWindow extends JDialog {
         int n = strip.getComponentCount();
         for (int i = 0; i < n; i++) {
             java.awt.Component c = strip.getComponent(i);
-            if (c instanceof JButton b) {
+            if (c instanceof JButton) {
+                JButton b = (JButton) c;
                 b.setForeground(i == cur ? new Color(0, 170, 255) : new Color(220, 220, 220));
                 b.setBorder(BorderFactory.createLineBorder(
                         i == cur ? new Color(0, 170, 255) : new Color(70, 70, 70),

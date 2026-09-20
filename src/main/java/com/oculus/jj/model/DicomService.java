@@ -291,9 +291,20 @@ public class DicomService {
             throw new IOException("WADO-RS request failed with status: " + responseCode);
         }
 
-        byte[] data = conn.getInputStream().readAllBytes();
+        byte[] data = readStreamToBytes(conn.getInputStream());
         conn.disconnect();
         return data;
+    }
+
+    private static byte[] readStreamToBytes(java.io.InputStream is) throws IOException {
+        try (java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+            }
+            return baos.toByteArray();
+        }
     }
 
     /**
@@ -313,7 +324,7 @@ public class DicomService {
             throw new IOException("WADO-RS metadata request failed with status: " + responseCode);
         }
 
-        String json = new String(conn.getInputStream().readAllBytes(), "UTF-8");
+        String json = new String(readStreamToBytes(conn.getInputStream()), "UTF-8");
         conn.disconnect();
         return json;
     }

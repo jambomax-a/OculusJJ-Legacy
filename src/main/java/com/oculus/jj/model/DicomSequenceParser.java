@@ -313,12 +313,12 @@ public class DicomSequenceParser {
 
         public int getType() { return type; }
         public String getTypeName() {
-            return switch (type) {
-                case 1 -> "STUDY";
-                case 2 -> "SERIES";
-                case 3 -> "IMAGE";
-                default -> "UNKNOWN";
-            };
+            switch (type) {
+                case 1: return "STUDY";
+                case 2: return "SERIES";
+                case 3: return "IMAGE";
+                default: return "UNKNOWN";
+            }
         }
 
         public String getReferenceUID() { return referenceUID; }

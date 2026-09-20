@@ -245,12 +245,19 @@ public class DicomMetadataDialog extends JFrame {
         }
     }
 
+    private static String repeatStr(String s, int count) {
+        if (count <= 0) return "";
+        StringBuilder sb = new StringBuilder(s.length() * count);
+        for (int i = 0; i < count; i++) sb.append(s);
+        return sb.toString();
+    }
+
     private void updateTableData() {
         tableModel.setRowCount(0);
         for (DicomTagEntry entry : allEntries) {
             String indent = "";
             if (entry.level > 0) {
-                indent = "  ".repeat(entry.level) + "└── ";
+                indent = repeatStr("  ", entry.level) + "└── ";
             }
             tableModel.addRow(new Object[] {
                     entry.tagStr,
@@ -279,7 +286,7 @@ public class DicomMetadataDialog extends JFrame {
             if (matches) {
                 String indent = "";
                 if (entry.level > 0) {
-                    indent = "  ".repeat(entry.level) + "└── ";
+                    indent = repeatStr("  ", entry.level) + "└── ";
                 }
                 tableModel.addRow(new Object[] {
                         entry.tagStr,
