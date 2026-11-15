@@ -26,6 +26,41 @@ import org.dcm4che3.data.Tag;
  */
 public class QueryController extends JFrame {
 
+    private static final class SmartAlbumRule {
+        private final boolean enabled;
+        private final String name;
+        private final boolean autoRetrieve;
+        private final String date;
+        private final String modality;
+
+        SmartAlbumRule(boolean enabled, String name, boolean autoRetrieve, String date, String modality) {
+            this.enabled = enabled;
+            this.name = name;
+            this.autoRetrieve = autoRetrieve;
+            this.date = date;
+            this.modality = modality;
+        }
+
+        boolean enabled() { return enabled; }
+        String name() { return name; }
+        boolean autoRetrieve() { return autoRetrieve; }
+        String date() { return date; }
+        String modality() { return modality; }
+    }
+
+    private static final class SmartAlbumResult {
+        private final Attributes attributes;
+        private final boolean autoRetrieve;
+
+        SmartAlbumResult(Attributes attributes, boolean autoRetrieve) {
+            this.attributes = attributes;
+            this.autoRetrieve = autoRetrieve;
+        }
+
+        Attributes attributes() { return attributes; }
+        boolean autoRetrieve() { return autoRetrieve; }
+    }
+
     private JList<DicomNode> nodeList;
     private JTextField globalSearchField;
     private int selectedSearchTabIndex = 0;
@@ -39,6 +74,11 @@ public class QueryController extends JFrame {
     private DefaultTableModel tableModel;
     private JButton queryButton, queryPatientButton, retrieveButton, verifyButton, settingsButton;
     private JComboBox<String> retrieveToCombo;
+        private javax.swing.Timer autoQueryTimer;
+        private boolean automaticQueryInProgress;
+        private final java.util.Set<String> autoRetrieveInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        private final java.util.prefs.Preferences autoQueryPrefs = java.util.prefs.Preferences
+            .userNodeForPackage(QueryController.class);
 
     private static QueryController instance = null;
 
@@ -47,6 +87,403 @@ public class QueryController extends JFrame {
             instance = new QueryController();
         }
         return instance;
+    }
+
+    /**
+     * P-H PACS: 検索テキストを設定してクエリ実行（menu "Query Selected Patient from Q&R Window..." 用）
+     *
+     * @param text  検索テキスト（PatientName 等）
+     * @param tab   検索種別（0=PatientName, 1=PatientID, 2=AccessionNumber, ...）
+     */
+    public void setSearchTextAndQuery(String text, int tab) {
+        globalSearchField.setText(text != null ? text : "");
+        selectedSearchTabIndex = tab;
+        setVisible(true);
+        toFront();
+        performQuery();
+    }
+
+    public void setToolbarSearchAndQuery(String text, int toolbarType) {
+        int queryType;
+        switch (toolbarType) {
+            case 1: queryType = 0; break; // Patient Name
+            case 2: queryType = 7; break; // Study Date
+            case 3: queryType = 2; break; // Accession Number
+            case 4: queryType = 8; break; // Modality
+            case 5: queryType = 9; break; // Series Description
+            case 6: queryType = 6; break; // Institution
+            default: queryType = -1; break; // Search across supported study-level fields
+        }
+        setSearchTextAndQuery(text, queryType);
+    }
+
+    public void refreshResults(Frame owner) {
+        if (owner != null) setLocationRelativeTo(owner);
+        setVisible(true);
+        toFront();
+        performQuery();
+    }
+
+    public void refreshOnDemandResults(Frame owner) {
+        if (owner != null) setLocationRelativeTo(owner);
+        setVisible(true);
+        toFront();
+        if (!com.oculus.jj.config.AppPreferences.getBool("ondemand.active", false)
+                || !com.oculus.jj.config.AppPreferences.getBool("ondemand.smartAlbumSearchEnabled", false)) {
+            performQuery();
+            return;
+        }
+        performSmartAlbumQueries();
+    }
+
+    private List<SmartAlbumRule> loadSmartAlbumRules() {
+        String json = com.oculus.jj.config.AppPreferences.getStr("ondemand.smartAlbums", "");
+        String[][] defaults = {
+                {"true", "Just Acquired (last hour)", "false", "Last hour", ""},
+                {"false", "Just Added (last hour)", "false", "Any date", ""},
+                {"false", "Just Opened", "false", "Any date", ""},
+                {"true", "Today CR", "true", "Today", "CR"},
+                {"true", "Today CT", "true", "Today", "CT"},
+                {"true", "Today MG", "true", "Today", "MG"}};
+        try {
+            String[][] rows = (json == null || json.trim().isEmpty()) ? defaults
+                    : new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, String[][].class);
+            List<SmartAlbumRule> rules = new ArrayList<>();
+            for (String[] row : rows) {
+                if (row.length == 5) {
+                    rules.add(new SmartAlbumRule(Boolean.parseBoolean(row[0]), row[1], Boolean.parseBoolean(row[2]), row[3], row[4]));
+                } else if (row.length == 4) {
+                    boolean enabled = row[0].startsWith("Today") || row[0].startsWith("Just Acquired");
+                    rules.add(new SmartAlbumRule(enabled, row[0], Boolean.parseBoolean(row[1]), row[2], row[3]));
+                }
+            }
+            return rules;
+        } catch (Exception ex) {
+            return java.util.Collections.emptyList();
+        }
+    }
+
+    private void performSmartAlbumQueries() {
+        DicomNode node = nodeList.getSelectedValue();
+        if (node == null) {
+            refreshNodes();
+            node = nodeList.getSelectedValue();
+        }
+        if (node == null) {
+            JOptionPane.showMessageDialog(this, LanguageManager.get("query.select_server", "Select a source server."));
+            return;
+        }
+        final DicomNode source = node;
+        List<SmartAlbumRule> rules = loadSmartAlbumRules();
+        if (rules.stream().noneMatch(SmartAlbumRule::enabled)) {
+            tableModel.setRowCount(0);
+            return;
+        }
+        queryButton.setEnabled(false);
+        tableModel.setRowCount(0);
+        new SwingWorker<List<SmartAlbumResult>, Void>() {
+            private final List<String> failures = new ArrayList<>();
+
+            @Override protected List<SmartAlbumResult> doInBackground() {
+                java.util.Map<String, SmartAlbumResult> unique = new java.util.LinkedHashMap<>();
+                for (SmartAlbumRule rule : rules) {
+                    if (!rule.enabled()) continue;
+                    if ((rule.name().startsWith("Just Added") || rule.name().startsWith("Just Opened"))
+                            && "Any date".equals(rule.date()) && rule.modality().trim().isEmpty()) continue;
+                    Attributes keys = createSmartAlbumKeys(rule);
+                    try {
+                        for (Attributes result : DicomService.getInstance().find(source, keys)) {
+                            if ("Last hour".equals(rule.date()) && !isStudyWithinLastHour(result)) continue;
+                            String uid = result.getString(0x0020000D, "").trim();
+                            if (!uid.isEmpty()) {
+                                SmartAlbumResult previous = unique.get(uid);
+                                unique.put(uid, new SmartAlbumResult(result,
+                                        rule.autoRetrieve() || (previous != null && previous.autoRetrieve())));
+                            }
+                        }
+                    } catch (Exception ex) {
+                        failures.add(rule.name() + ": " + ex.getMessage());
+                    }
+                }
+                return new ArrayList<>(unique.values());
+            }
+
+            @Override protected void done() {
+                try {
+                    List<SmartAlbumResult> results = get();
+                    List<String> retrieveUIDs = new ArrayList<>();
+                    DicomDatabase local = DicomDatabase.activeLocalDatabase();
+                    if (local == null) local = DicomDatabase.defaultDatabase();
+                    for (SmartAlbumResult smartResult : results) {
+                        Attributes attr = smartResult.attributes();
+                        Vector<String> row = new Vector<>();
+                        row.add(attr.getString(0x00100010, ""));
+                        row.add(attr.getString(0x00100020, ""));
+                        row.add(attr.getString(0x00100030, ""));
+                        row.add(attr.getString(0x00081030, ""));
+                        row.add(attr.getString(0x00080061, ""));
+                        row.add(attr.getString(0x00201206, "0"));
+                        row.add(attr.getString(0x00080020, ""));
+                        row.add(attr.getString(0x00080030, ""));
+                        row.add(source.getAeTitle());
+                        row.add(attr.getString(0x00080050, ""));
+                        String uid = attr.getString(0x0020000D, "");
+                        row.add(uid);
+                        tableModel.addRow(row);
+
+                        if (smartResult.autoRetrieve() && local != null) {
+                            int remoteCount = attr.getInt(0x00201206, 0);
+                            DicomStudy localStudy = local.getStudyByUID(uid);
+                            int localCount = localStudy == null || localStudy.getNumberOfImages() == null
+                                    ? 0 : localStudy.getNumberOfImages();
+                            if (remoteCount > localCount && autoRetrieveInFlight.add(uid)) retrieveUIDs.add(uid);
+                        }
+                    }
+                    resultsTable.repaint();
+                    if (!retrieveUIDs.isEmpty()) retrieveSmartAlbumResults(source, retrieveUIDs);
+                } catch (Exception ex) {
+                    resultsTable.setToolTipText(ex.getMessage());
+                } finally {
+                    queryButton.setEnabled(true);
+                    if (!failures.isEmpty()) resultsTable.setToolTipText(String.join("\n", failures));
+                }
+            }
+        }.execute();
+    }
+
+    private Attributes createSmartAlbumKeys(SmartAlbumRule rule) {
+        Attributes keys = new Attributes();
+        keys.setString(0x00080052, org.dcm4che3.data.VR.CS, "STUDY");
+        java.text.SimpleDateFormat dateFormat = new java.text.SimpleDateFormat("yyyyMMdd");
+        Calendar calendar = Calendar.getInstance();
+        switch (rule.date()) {
+            case "Today":
+            case "Last hour":
+                keys.setString(0x00080020, org.dcm4che3.data.VR.DA, dateFormat.format(calendar.getTime()));
+                break;
+            case "Yesterday":
+                calendar.add(Calendar.DATE, -1);
+                keys.setString(0x00080020, org.dcm4che3.data.VR.DA, dateFormat.format(calendar.getTime()));
+                break;
+            case "Last week":
+                String end = dateFormat.format(calendar.getTime());
+                calendar.add(Calendar.DATE, -7);
+                keys.setString(0x00080020, org.dcm4che3.data.VR.DA, dateFormat.format(calendar.getTime()) + "-" + end);
+                break;
+            default:
+                break;
+        }
+        if (!rule.modality().trim().isEmpty()) keys.setString(0x00080061, org.dcm4che3.data.VR.CS, rule.modality());
+        keys.setString(0x00100010, org.dcm4che3.data.VR.PN, "");
+        keys.setString(0x00100020, org.dcm4che3.data.VR.LO, "");
+        keys.setString(0x00100030, org.dcm4che3.data.VR.DA, "");
+        keys.setString(0x00081030, org.dcm4che3.data.VR.LO, "");
+        if (!keys.contains(0x00080061)) keys.setString(0x00080061, org.dcm4che3.data.VR.CS, "");
+        keys.setString(0x00201206, org.dcm4che3.data.VR.IS, "");
+        keys.setString(0x00080020, org.dcm4che3.data.VR.DA, keys.getString(0x00080020, ""));
+        keys.setString(0x00080030, org.dcm4che3.data.VR.TM, "");
+        keys.setString(0x00080050, org.dcm4che3.data.VR.SH, "");
+        keys.setString(0x0020000D, org.dcm4che3.data.VR.UI, "");
+        return keys;
+    }
+
+    private boolean isStudyWithinLastHour(Attributes result) {
+        String studyDate = result.getString(0x00080020, "");
+        String studyTime = result.getString(0x00080030, "");
+        if (studyDate.length() != 8 || studyTime.length() < 2) return false;
+        try {
+            java.time.LocalDate date = java.time.LocalDate.parse(studyDate, java.time.format.DateTimeFormatter.BASIC_ISO_DATE);
+            String timeDigits = studyTime.replaceAll("[^0-9].*$", "");
+            timeDigits = (timeDigits + "000000").substring(0, 6);
+            java.time.LocalTime time = java.time.LocalTime.of(Integer.parseInt(timeDigits.substring(0, 2)),
+                    Integer.parseInt(timeDigits.substring(2, 4)), Integer.parseInt(timeDigits.substring(4, 6)));
+            java.time.LocalDateTime studyDateTime = java.time.LocalDateTime.of(date, time);
+            java.time.LocalDateTime now = java.time.LocalDateTime.now();
+            return !studyDateTime.isAfter(now) && !studyDateTime.isBefore(now.minusHours(1));
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    /**
+     * HOROS Preferences On-Demand: "Maximum number of background auto-retrieve requests per server"
+     * サーバー毎の最大並行数（既定2、1〜6）を AppPreferences から読み取る。
+     */
+    private static int maxAutoRetrievePerServer() {
+        int max = com.oculus.jj.config.AppPreferences.getInt("ondemand.maxBackgroundRequests", 2);
+        return Math.max(1, Math.min(6, max));
+    }
+
+    /**
+     * 指定の並行度で C-MOVE を実行する共通ヘルパー（失敗一覧を返す）。
+     * Semaphore でサーバー毎の最大同時要求数を制御する。
+     */
+    private List<String> moveStudiesWithLimit(DicomNode node, List<String> uids, java.util.concurrent.Semaphore limiter, boolean cancellable) throws InterruptedException {
+        List<String> failures = new ArrayList<>();
+        List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
+        for (String uid : uids) {
+            limiter.acquire();
+            if (cancellable && Thread.currentThread().isInterrupted()) break;
+            futures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    DicomService.getInstance().move(node, uid);
+                } catch (Exception ex) {
+                    synchronized (failures) { failures.add(uid + ": " + ex.getMessage()); }
+                } finally {
+                    limiter.release();
+                    autoRetrieveInFlight.remove(uid);
+                }
+            }));
+        }
+        for (java.util.concurrent.Future<?> f : futures) {
+            try { f.get(60, java.util.concurrent.TimeUnit.MINUTES); } catch (Exception ignored) { }
+        }
+        return failures;
+    }
+
+    private void retrieveSmartAlbumResults(DicomNode node, List<String> uids) {
+        int limit = maxAutoRetrievePerServer();
+        new SwingWorker<Void, Void>() {
+            private final List<String> failures = new ArrayList<>();
+
+            @Override protected Void doInBackground() {
+                try {
+                    failures.addAll(moveStudiesWithLimit(node, uids,
+                            new java.util.concurrent.Semaphore(limit), false));
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                return null;
+            }
+            @Override protected void done() {
+                if (!failures.isEmpty()) resultsTable.setToolTipText(String.join("\n", failures));
+                resultsTable.repaint();
+            }
+        }.execute();
+    }
+
+    public void configureAutoQuery(Frame owner) {
+        int savedInterval = Math.max(1, Math.min(1440, autoQueryPrefs.getInt("autoQuery.intervalMinutes", 5)));
+        javax.swing.JCheckBox enabled = new javax.swing.JCheckBox(
+                LanguageManager.get("query.auto.enable", "Run automatic Query/Retrieve"),
+                autoQueryPrefs.getBoolean("autoQuery.enabled", false));
+        javax.swing.JSpinner interval = new javax.swing.JSpinner(
+                new javax.swing.SpinnerNumberModel(savedInterval, 1, 1440, 1));
+        javax.swing.JPanel panel = new javax.swing.JPanel(new java.awt.GridLayout(0, 1, 4, 4));
+        panel.add(enabled);
+        javax.swing.JPanel intervalRow = new javax.swing.JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 4, 0));
+        intervalRow.add(new javax.swing.JLabel(LanguageManager.get("query.auto.interval", "Refresh interval (minutes):")));
+        intervalRow.add(interval);
+        panel.add(intervalRow);
+        int answer = javax.swing.JOptionPane.showConfirmDialog(owner, panel,
+                LanguageManager.get("query.auto.title", "Automatic Query/Retrieve"),
+                javax.swing.JOptionPane.OK_CANCEL_OPTION, javax.swing.JOptionPane.QUESTION_MESSAGE);
+        if (answer != javax.swing.JOptionPane.OK_OPTION) return;
+
+        int minutes = ((Number) interval.getValue()).intValue();
+        boolean shouldRun = enabled.isSelected();
+        autoQueryPrefs.putInt("autoQuery.intervalMinutes", minutes);
+        autoQueryPrefs.putBoolean("autoQuery.enabled", shouldRun);
+        if (shouldRun) {
+            startAutoQueryTimer(minutes);
+            showQueryDialog(owner);
+            automaticQueryInProgress = true;
+            performQuery();
+        } else {
+            stopAutoQueryTimer();
+            showQueryDialog(owner);
+        }
+    }
+
+    public static void resumeSavedAutoQuery(Frame owner) {
+        java.util.prefs.Preferences prefs = java.util.prefs.Preferences.userNodeForPackage(QueryController.class);
+        if (!prefs.getBoolean("autoQuery.enabled", false)) return;
+        QueryController controller = getInstance();
+        controller.startAutoQueryTimer(Math.max(1, Math.min(1440, prefs.getInt("autoQuery.intervalMinutes", 5))));
+        controller.refreshNodes();
+        controller.automaticQueryInProgress = true;
+        controller.performQuery();
+    }
+
+    private void startAutoQueryTimer(int minutes) {
+        stopAutoQueryTimer();
+        autoQueryTimer = new javax.swing.Timer(minutes * 60_000, e -> {
+            if (queryButton.isEnabled() && nodeList.getSelectedValue() != null) {
+                automaticQueryInProgress = true;
+                performQuery();
+            }
+        });
+        autoQueryTimer.setRepeats(true);
+        autoQueryTimer.start();
+    }
+
+    private void stopAutoQueryTimer() {
+        if (autoQueryTimer != null) {
+            autoQueryTimer.stop();
+            autoQueryTimer = null;
+        }
+    }
+
+    public boolean retrieveSelectedResults(Frame owner) {
+        if (!isVisible() || resultsTable.getSelectedRowCount() == 0) return false;
+        if (owner != null) setLocationRelativeTo(owner);
+        setVisible(true);
+        toFront();
+        performRetrieve();
+        return true;
+    }
+
+    private void addSelectedResultsToLocalDatabase() {
+        int[] selectedRows = resultsTable.getSelectedRows();
+        if (selectedRows.length == 0) {
+            JOptionPane.showMessageDialog(this,
+                    LanguageManager.get("query.select_studies", "Select study/studies first."));
+            return;
+        }
+        DicomNode sourceNode = nodeList.getSelectedValue();
+        if (sourceNode == null) return;
+        DicomDatabase localDatabase = DicomDatabase.activeLocalDatabase();
+        if (localDatabase == null) localDatabase = DicomDatabase.defaultDatabase();
+
+        int added = 0;
+        for (int selectedRow : selectedRows) {
+            int row = resultsTable.convertRowIndexToModel(selectedRow);
+            com.oculus.jj.model.DicomStudy remote = new com.oculus.jj.model.DicomStudy();
+            String patientName = stringAt(row, 0);
+            remote.setName(patientName);
+            remote.setPatientName(patientName);
+            remote.setPatientID(stringAt(row, 1));
+            remote.setStudyName(stringAt(row, 3));
+            remote.setModality(stringAt(row, 4));
+            remote.setAccessionNumber(stringAt(row, 9));
+            remote.setStudyInstanceUID(stringAt(row, 10));
+            remote.setSourceNodeName(sourceNode.getName());
+            try {
+                remote.setNumberOfImages(Integer.parseInt(stringAt(row, 5)));
+            } catch (NumberFormatException ignored) {
+                remote.setNumberOfImages(0);
+            }
+            String studyDate = stringAt(row, 6);
+            if (studyDate.matches("\\d{8}")) {
+                try {
+                    remote.setDate(java.time.LocalDate.parse(studyDate,
+                            java.time.format.DateTimeFormatter.BASIC_ISO_DATE).atStartOfDay());
+                } catch (java.time.DateTimeException ignored) {
+                }
+            }
+            if (localDatabase.addRemoteStudy(remote)) added++;
+        }
+
+        BrowserController browser = BrowserController.currentBrowser();
+        if (browser != null) browser.refreshDatabase(null);
+        JOptionPane.showMessageDialog(this,
+                String.format(LanguageManager.get("query.add_local.done", "Added %d remote study/studies to the local database."), added),
+                LanguageManager.get("query.add_local.title", "Add to Local Database"), JOptionPane.INFORMATION_MESSAGE);
+    }
+
+    private String stringAt(int row, int column) {
+        Object value = tableModel.getValueAt(row, column);
+        return value != null ? value.toString().trim() : "";
     }
 
     private QueryController() {
@@ -163,18 +600,21 @@ public class QueryController extends JFrame {
         queryButton = new JButton(LanguageManager.get("query.btn.query", "Query"));
         queryPatientButton = new JButton(LanguageManager.get("query.btn.querypatient", "Query Patient"));
         retrieveButton = new JButton(LanguageManager.get("query.btn.retrieve", "Retrieve"));
+        JButton addToLocalButton = new JButton(LanguageManager.get("query.btn.add_local", "Add to Local DB"));
         verifyButton = new JButton(LanguageManager.get("query.btn.verify", "Verify"));
         settingsButton = new JButton(LanguageManager.get("query.btn.settings", "Settings"));
 
         queryButton.addActionListener(e -> performQuery());
         queryPatientButton.addActionListener(e -> performQuery());
         retrieveButton.addActionListener(e -> performRetrieve());
+        addToLocalButton.addActionListener(e -> addSelectedResultsToLocalDatabase());
         verifyButton.addActionListener(e -> performVerify());
         settingsButton.addActionListener(e -> PreferencesController.getInstance().setVisible(true));
 
         toolbar.add(queryButton);
         toolbar.add(queryPatientButton);
         toolbar.add(retrieveButton);
+        toolbar.add(addToLocalButton);
         toolbar.add(verifyButton);
         toolbar.add(settingsButton);
 
@@ -250,10 +690,20 @@ public class QueryController extends JFrame {
             return;
         }
 
+        String searchText = globalSearchField.getText().trim();
+        // HOROS-20240407準拠 (QueryController.mm "No query parameters provided"):
+        // 検索テキスト・日付条件・モダリティ条件がどれも指定されていない場合、全件C-FINDになり
+        // 非常に時間がかかる（または失敗する）可能性があるため、まず確認する。
+        boolean blankQuery = searchText.isEmpty()
+                && anyDateBtn.isSelected()
+                && modalityCheckBoxes.stream().noneMatch(JCheckBox::isSelected);
+        if (blankQuery && !confirmBlankQuery()) {
+            return;
+        }
+
         Attributes keys = new Attributes();
         keys.setString(0x00080052, org.dcm4che3.data.VR.CS, "STUDY"); // QueryRetrieveLevel
 
-        String searchText = globalSearchField.getText().trim();
         int tabIndex = selectedSearchTabIndex;
 
         // Tab-based search
@@ -280,6 +730,15 @@ public class QueryController extends JFrame {
                 case 6:
                     keys.setString(0x00080080, org.dcm4che3.data.VR.LO, "*" + searchText + "*"); // InstitutionName
                     break;
+                case 7:
+                    keys.setString(0x00080020, org.dcm4che3.data.VR.DA, searchText); // StudyDate
+                    break;
+                case 8:
+                    keys.setString(0x00080061, org.dcm4che3.data.VR.CS, searchText); // ModalitiesInStudy
+                    break;
+                case 9:
+                    keys.setString(0x00081030, org.dcm4che3.data.VR.LO, "*" + searchText + "*"); // StudyDescription
+                    break;
             }
         }
 
@@ -287,20 +746,20 @@ public class QueryController extends JFrame {
         SimpleDateFormat sdf = new SimpleDateFormat("yyyyMMdd");
         Calendar cal = Calendar.getInstance();
         if (todayBtn.isSelected()) {
-            keys.setString(0x00080021, org.dcm4che3.data.VR.DA, sdf.format(cal.getTime())); // StudyDateAndTime
+            keys.setString(0x00080020, org.dcm4che3.data.VR.DA, sdf.format(cal.getTime())); // StudyDate
         } else if (yesterdayBtn.isSelected()) {
             cal.add(Calendar.DATE, -1);
-            keys.setString(0x00080021, org.dcm4che3.data.VR.DA, sdf.format(cal.getTime())); // StudyDateAndTime
+            keys.setString(0x00080020, org.dcm4che3.data.VR.DA, sdf.format(cal.getTime())); // StudyDate
         } else if (last7DaysBtn.isSelected()) {
             String end = sdf.format(cal.getTime());
             cal.add(Calendar.DATE, -7);
             String start = sdf.format(cal.getTime());
-            keys.setString(0x00080021, org.dcm4che3.data.VR.DA, start + "-" + end); // StudyDateAndTime (last 7 days)
+            keys.setString(0x00080020, org.dcm4che3.data.VR.DA, start + "-" + end); // StudyDate (last 7 days)
         } else if (lastMonthBtn.isSelected()) {
             String end = sdf.format(cal.getTime());
             cal.add(Calendar.MONTH, -1);
             String start = sdf.format(cal.getTime());
-            keys.setString(0x00080021, org.dcm4che3.data.VR.DA, start + "-" + end); // StudyDateAndTime (last month)
+            keys.setString(0x00080020, org.dcm4che3.data.VR.DA, start + "-" + end); // StudyDate (last month)
         }
 
         // Modality Filter
@@ -313,19 +772,19 @@ public class QueryController extends JFrame {
             }
         }
         if (mods.length() > 0) {
-            keys.setString(0x0008103F, org.dcm4che3.data.VR.CS, mods.toString()); // ModalitiesInStudy
+            keys.setString(0x00080061, org.dcm4che3.data.VR.CS, mods.toString()); // ModalitiesInStudy
         }
 
         // Return keys
-        keys.setString(0x00100010, org.dcm4che3.data.VR.PN, ""); // PatientName
-        keys.setString(0x00100020, org.dcm4che3.data.VR.LO, ""); // PatientID
-        keys.setString(0x00100030, org.dcm4che3.data.VR.DA, ""); // PatientBirthDate
-        keys.setString(0x00080020, org.dcm4che3.data.VR.DA, ""); // StudyDate
-        keys.setString(0x00081030, org.dcm4che3.data.VR.LO, ""); // StudyDescription
-        keys.setString(0x0008103F, org.dcm4che3.data.VR.CS, ""); // ModalitiesInStudy
-        keys.setString(0x00080050, org.dcm4che3.data.VR.SH, ""); // AccessionNumber
-        keys.setString(0x00201206, org.dcm4che3.data.VR.IS, ""); // NumberOfStudyRelatedInstances
-        keys.setString(0x0020000D, org.dcm4che3.data.VR.UI, ""); // StudyInstanceUID
+        if (!keys.contains(0x00100010)) keys.setString(0x00100010, org.dcm4che3.data.VR.PN, ""); // PatientName
+        if (!keys.contains(0x00100020)) keys.setString(0x00100020, org.dcm4che3.data.VR.LO, ""); // PatientID
+        if (!keys.contains(0x00100030)) keys.setString(0x00100030, org.dcm4che3.data.VR.DA, ""); // PatientBirthDate
+        if (!keys.contains(0x00080020)) keys.setString(0x00080020, org.dcm4che3.data.VR.DA, ""); // StudyDate
+        if (!keys.contains(0x00081030)) keys.setString(0x00081030, org.dcm4che3.data.VR.LO, ""); // StudyDescription
+        if (!keys.contains(0x00080061)) keys.setString(0x00080061, org.dcm4che3.data.VR.CS, ""); // ModalitiesInStudy
+        if (!keys.contains(0x00080050)) keys.setString(0x00080050, org.dcm4che3.data.VR.SH, ""); // AccessionNumber
+        if (!keys.contains(0x00201206)) keys.setString(0x00201206, org.dcm4che3.data.VR.IS, ""); // NumberOfStudyRelatedInstances
+        if (!keys.contains(0x0020000D)) keys.setString(0x0020000D, org.dcm4che3.data.VR.UI, ""); // StudyInstanceUID
 
         queryButton.setEnabled(false);
         tableModel.setRowCount(0);
@@ -333,6 +792,7 @@ public class QueryController extends JFrame {
         SwingWorker<List<Attributes>, Void> worker = new SwingWorker<List<Attributes>, Void>() {
             @Override
             protected List<Attributes> doInBackground() throws Exception {
+                if (tabIndex == -1 && !searchText.isEmpty()) return findAcrossFields(node, keys, searchText);
                 return DicomService.getInstance().find(node, keys);
             }
 
@@ -346,7 +806,7 @@ public class QueryController extends JFrame {
                         row.add(attr.getString(0x00100020, "")); // PatientID
                         row.add(attr.getString(0x00100030, "")); // PatientBirthDate
                         row.add(attr.getString(0x00081030, "")); // StudyDescription
-                        row.add(attr.getString(0x0008103F, "")); // ModalitiesInStudy
+                        row.add(attr.getString(0x00080061, "")); // ModalitiesInStudy
                         row.add(attr.getString(0x00201206, "0")); // NumberOfStudyRelatedInstances
                         row.add(attr.getString(0x00080020, "")); // StudyDate
                         row.add(attr.getString(0x00080030, "")); // StudyTime
@@ -355,12 +815,102 @@ public class QueryController extends JFrame {
                         row.add(attr.getString(0x0020000D, "")); // StudyInstanceUID
                         tableModel.addRow(row);
                     }
+                    retrievePartiallyLocalOnDemandStudies(node, results);
                 } catch (Exception e) {
                     e.printStackTrace();
-                    JOptionPane.showMessageDialog(QueryController.this, LanguageManager.get("query.failed", "Query failed: ") + e.getMessage());
+                    if (automaticQueryInProgress) {
+                        resultsTable.setToolTipText(LanguageManager.get("query.auto.last_failed", "Last automatic query failed:") + " " + e.getMessage());
+                    } else {
+                        JOptionPane.showMessageDialog(QueryController.this,
+                                LanguageManager.get("query.failed", "Query failed: ") + e.getMessage());
+                    }
                 } finally {
                     queryButton.setEnabled(true);
+                    automaticQueryInProgress = false;
                 }
+            }
+        };
+        worker.execute();
+    }
+
+    /**
+     * HOROS-20240407準拠 (QueryController.mm: "No query parameters provided. The query may take
+     * a long time."): 検索パラメータが全くない全件C-FINDを実行する前に、ユーザーに確認する。
+     * 自動更新（Timer）中はHOROSと同様にダイアログをスキップして実行する。
+     */
+    private boolean confirmBlankQuery() {
+        if (automaticQueryInProgress) {
+            return true;
+        }
+        int answer = JOptionPane.showConfirmDialog(this,
+                LanguageManager.get("query.blank.confirm",
+                        "No query parameters provided. The query may take a long time."),
+                LanguageManager.get("query.title", "DICOM Query/Retrieve"),
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
+        return answer == JOptionPane.OK_OPTION;
+    }
+
+    private List<Attributes> findAcrossFields(DicomNode node, Attributes baseKeys, String searchText) throws Exception {
+        int[] tags = {0x00100010, 0x00100020, 0x00080050, 0x00081030, 0x00080090, 0x00080080};
+        org.dcm4che3.data.VR[] vrs = {org.dcm4che3.data.VR.PN, org.dcm4che3.data.VR.LO,
+                org.dcm4che3.data.VR.SH, org.dcm4che3.data.VR.LO, org.dcm4che3.data.VR.PN, org.dcm4che3.data.VR.LO};
+        java.util.Map<String, Attributes> unique = new java.util.LinkedHashMap<>();
+        Exception lastFailure = null;
+        for (int i = 0; i < tags.length; i++) {
+            Attributes query = new Attributes(baseKeys);
+            query.setString(tags[i], vrs[i], "*" + searchText + "*");
+            try {
+                for (Attributes result : DicomService.getInstance().find(node, query)) {
+                    String uid = result.getString(0x0020000D, "").trim();
+                    if (!uid.isEmpty()) unique.putIfAbsent(uid, result);
+                }
+            } catch (Exception ex) {
+                lastFailure = ex;
+            }
+        }
+        if (unique.isEmpty() && lastFailure != null) throw lastFailure;
+        return new ArrayList<>(unique.values());
+    }
+
+    private void retrievePartiallyLocalOnDemandStudies(DicomNode source, List<Attributes> results) {
+        if (!com.oculus.jj.config.AppPreferences.getBool("ondemand.active", false)
+                || !com.oculus.jj.config.AppPreferences.getBool("ondemand.autoRetrievePartialLocal", true)
+                || source == null || results == null || results.isEmpty()) return;
+
+        DicomDatabase localDatabase = DicomDatabase.activeLocalDatabase();
+        if (localDatabase == null) localDatabase = DicomDatabase.defaultDatabase();
+        if (localDatabase == null) return;
+
+        List<String> studyUIDs = new ArrayList<>();
+        for (Attributes result : results) {
+            String uid = result.getString(0x0020000D, "").trim();
+            if (uid.isEmpty()) continue;
+            int remoteCount = result.getInt(0x00201206, 0);
+            DicomStudy local = localDatabase.getStudyByUID(uid);
+            if (local == null) continue;
+            int localCount = local.getNumberOfImages() == null ? 0 : local.getNumberOfImages();
+            if (remoteCount > localCount && localCount > 0 && autoRetrieveInFlight.add(uid)) studyUIDs.add(uid);
+        }
+        if (studyUIDs.isEmpty()) return;
+
+        // HOROS Preferences On-Demand: "Maximum number of background auto-retrieve requests per server"
+        int limit = maxAutoRetrievePerServer();
+        SwingWorker<Void, Void> worker = new SwingWorker<Void, Void>() {
+            private final List<String> failures = new ArrayList<>();
+
+            @Override protected Void doInBackground() {
+                try {
+                    failures.addAll(moveStudiesWithLimit(source, studyUIDs,
+                            new java.util.concurrent.Semaphore(limit), true));
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                return null;
+            }
+
+            @Override protected void done() {
+                resultsTable.repaint();
+                if (!failures.isEmpty()) resultsTable.setToolTipText(String.join("\n", failures));
             }
         };
         worker.execute();

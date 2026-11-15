@@ -73,6 +73,9 @@ public class DicomPix {
     private float windowWidth = 0.0f;
     private float defaultWL = 0.0f;
     private float defaultWW = 0.0f;
+    private int[] voiLUTData;
+    private int voiLUTFirstMappedValue;
+    private int voiLUTBits = 8;
 
     // Rescale Slope/Intercept (HU等への変換用)
     private float rescaleSlope = 1.0f;
@@ -87,6 +90,11 @@ public class DicomPix {
     private float radionuclideTotalDose = 0.0f;       // RadionuclideTotalDose (0008,2114)
     private float halflife = 0.0f;                    // RadionuclideHalfLife (0008,2116)
     private boolean hasSUV = false;                   // checkSUV 相当の判定結果
+    private long acquisitionTimeMillis = Long.MIN_VALUE;
+    private long injectionTimeMillis = Long.MIN_VALUE;
+    private boolean suvConverted;
+    private double suvScaleFactor;
+    private float[] suvParameterOverride;
 
     // 画像サイズ
     private int width;
@@ -182,6 +190,12 @@ public class DicomPix {
         }
     }
     // ── Fusion Overlay Fields (PET/CT融合用) ──
+    // HOROS-20240407準拠: Grow Region (2D/3D Segmentation) の2Dスライス連動オーバーレイ
+    private transient boolean[] segMaskSlice = null;    // 本スライスのマスク（幅×高さ）
+    private transient BufferedImage segCached = null;   // 描画済み半透明マスク画像（キャッシュ）
+    private transient java.awt.Color segColor = new java.awt.Color(255, 80, 80);
+    private transient float segAlpha = 0.4f;
+
     private DicomPix fusionOverlayPix = null;       // 重ね合わせる前景画像（PET/SPECT）
     private double fusionWeight = 0.5;              // ブレンド重み 0.0~1.0
     private FusionImageProcessor.FusionMode fusionMode = FusionImageProcessor.FusionMode.COLOR;
@@ -215,6 +229,10 @@ public class DicomPix {
             return imageObj.getSopInstanceUID();
         }
         return null;
+    }
+
+    public String getSOPClassUID() {
+        return sopClassUID;
     }
 
     /**
@@ -315,30 +333,49 @@ public class DicomPix {
             // VOI LUT
             org.dcm4che3.data.Sequence voiLutSeq = attrs.getSequence(0x00283010); // VOILUTSequence
             if (voiLutSeq != null && !voiLutSeq.isEmpty()) {
-                // // System.out.println("[DEBUG] DicomPix.readHeader() - Found VOI LUT
-                // sequence. High priority.");
-                // VOI LUTがある場合は、後で適用することを検討するか、BestFitを促す
+                org.dcm4che3.data.Attributes voiLut = voiLutSeq.get(0);
+                if (voiLut != null) {
+                    int[] descriptor = voiLut.getInts(0x00283002); // LUTDescriptor
+                    int[] data = voiLut.getInts(0x00283006); // LUTData
+                    if (descriptor != null && descriptor.length >= 3 && data != null) {
+                        int entries = descriptor[0] & 0xFFFF;
+                        if (entries == 0) entries = 65536;
+                        if (entries > 0 && data.length >= entries) {
+                            this.voiLUTFirstMappedValue = isSigned ? (short) descriptor[1] : descriptor[1] & 0xFFFF;
+                            this.voiLUTBits = Math.max(1, Math.min(16, descriptor[2] & 0xFFFF));
+                            this.voiLUTData = java.util.Arrays.copyOf(data, entries);
+                        }
+                    }
+                }
             }
 
             // HOROS-20240407準拠: DCMPix.m 6327-6464行目 - SUV 属性の読み込み
             // PatientsWeight (0010,1030)
             this.patientsWeight = attrs.getFloat(0x00101030, 0.0f);
-            // Units (0008,103E)
-            this.units = attrs.getString(0x0008103E, null);
-            // DecayCorrection (0008,2112)
-            this.decayCorrection = attrs.getString(0x00082112, null);
-            // RadiopharmaceuticalInformationSequence (0008,2110)
-            org.dcm4che3.data.Sequence radSeq = attrs.getSequence(0x00082110);
+            // Units (0054,1001)
+            this.units = attrs.getString(0x00541001, null);
+            // DecayCorrection (0054,1102)
+            this.decayCorrection = attrs.getString(0x00541102, null);
+            // RadiopharmaceuticalInformationSequence (0054,0016)
+            org.dcm4che3.data.Sequence radSeq = attrs.getSequence(0x00540016);
             if (radSeq != null && !radSeq.isEmpty()) {
                 org.dcm4che3.data.Attributes radItem = radSeq.get(0);
                 if (radItem != null) {
-                    // RadionuclideTotalDose (0008,2114)
-                    this.radionuclideTotalDose = radItem.getFloat(0x00082114, 0.0f);
-                    // RadionuclideHalfLife (0008,2116)
-                    this.halflife = radItem.getFloat(0x00082116, 0.0f);
+                    // RadionuclideTotalDose (0018,1074)
+                    this.radionuclideTotalDose = radItem.getFloat(0x00181074, 0.0f);
+                    // RadionuclideHalfLife (0018,1075)
+                    this.halflife = radItem.getFloat(0x00181075, 0.0f);
+                    this.injectionTimeMillis = dicomDateTime(radItem, 0x00181078,
+                            0x00080022, 0x00181072, 0x00080021, 0x00080031);
                 }
             }
             this.hasSUV = hasSUV();
+                this.acquisitionTimeMillis = dicomDateTime(attrs, 0x0008002A,
+                    0x00080022, 0x00080032, 0x00080021, 0x00080031);
+            if (injectionTimeMillis != Long.MIN_VALUE && acquisitionTimeMillis != Long.MIN_VALUE
+                    && injectionTimeMillis > acquisitionTimeMillis) {
+                injectionTimeMillis -= 24L * 60L * 60L * 1000L;
+            }
 
             // Rescale Slope/Intercept
             this.rescaleSlope = attrs.getFloat(0x00281053, 1.0f); // RescaleSlope
@@ -911,22 +948,24 @@ public class DicomPix {
         float low = windowLevel - (windowWidth / 2f);
         float actualWW = (windowWidth < 1.0f) ? 1.0f : windowWidth;
         float factor = 255.0f / actualWW;
+        boolean useVoiLUT = com.oculus.jj.config.AppPreferences.isUseVOILUT() && voiLUTData != null && !suvConverted;
 
         for (int i = 0; i < 65536; i++) {
             // DICOMのピクセル値に応じたRescale Slope/Interceptを考慮
             float rawValue = isSigned ? (float) ((short) i) : (float) i;
             float v = rawValue * rescaleSlope + rescaleIntercept;
+            if (suvConverted) v *= suvScaleFactor;
 
-            // HOROS-20240407準拠: MONOCHROME1の場合、データ(v)とWLを両方反転させる
-            if (this.isInverse) {
-                v = -v;
+            int p;
+            if (useVoiLUT) {
+                p = mapVOILUTValue(Math.round(v), voiLUTFirstMappedValue, voiLUTBits, voiLUTData, this.isInverse);
+            } else {
+                // HOROS-20240407準拠: MONOCHROME1の場合、データ(v)とWLを両方反転させる
+                if (this.isInverse) v = -v;
+                p = (int) ((v - low) * factor);
+                if (p < 0) p = 0;
+                if (p > 255) p = 255;
             }
-
-            int p = (int) ((v - low) * factor);
-            if (p < 0)
-                p = 0;
-            if (p > 255)
-                p = 255;
 
             // Note: vとWL(lowの一部)が両方反転しているため、ここで255-pをする必要はない
             lut[i] = (byte) p;
@@ -960,6 +999,14 @@ public class DicomPix {
                 pixels[i] = (gray << 16) | (gray << 8) | gray;
             }
         }
+    }
+
+    static int mapVOILUTValue(int modalityValue, int firstMappedValue, int bits, int[] data, boolean inverse) {
+        int index = Math.max(0, Math.min(data.length - 1, modalityValue - firstMappedValue));
+        int maxOutput = bits >= 16 ? 65535 : (1 << Math.max(1, bits)) - 1;
+        int output = (int) Math.round((data[index] & 0xFFFF) * 255.0 / maxOutput);
+        output = Math.max(0, Math.min(255, output));
+        return inverse ? 255 - output : output;
     }
 
     /**
@@ -1207,6 +1254,14 @@ public class DicomPix {
     }
 
     /**
+     * 現在のCLUT LUTを取得
+     * @return CLUT LUT配列（256エントリのRGB値）、未設定の場合は null
+     */
+    public int[] getCLUTLUT() {
+        return clutLUT;
+    }
+
+    /**
      * 算術減算 (HOROS: DCMPix.m -imageArithmeticSubtraction:absolute: / arithmeticSubtractImages:)
      * 別のDicomPixのピクセル値を、現在のピクセル値からin-placeで差し引く。
      * - HOROSは生データをmemcpyで上書き（幅/高さは変更しない）
@@ -1230,6 +1285,151 @@ public class DicomPix {
         if (isGrayscale && rawShortData != null) {
             applyWLWWInMemory();
             thumbnailImage = null;
+        }
+    }
+
+    // ========================================================================
+    // HOROS-20240407準拠: Subtraction (XA造影CT向け)
+    // - subCtrlOnOff: トグル。ON時 各フレーム = フレーム - マスクフレーム
+    // - subCtrlOffset: 8方向1ピクセルシフトでマスクをずらして再引算
+    // - subSharpen:   シャープフィルタ(5x5)を引算結果に適用
+    // ========================================================================
+
+    /** 引算前の生データバックアップ (HOROS: 引算OFF時に元に戻す用) */
+    private short[] originalShortDataBackup = null;
+
+    /** 引算状態のフラグ (HOROS: [subCtrlOnOff state]) */
+    private boolean subtractionEnabled = false;
+
+    public boolean isSubtractionEnabled() {
+        return subtractionEnabled;
+    }
+
+    public void setSubtractionEnabled(boolean on) {
+        this.subtractionEnabled = on;
+    }
+
+    /**
+     * バックアップを取得（初回のみ生データを保持）
+     */
+    public short[] getOriginalShortData() {
+        if (originalShortDataBackup == null && rawShortData != null) {
+            originalShortDataBackup = rawShortData.clone();
+        }
+        return originalShortDataBackup;
+    }
+
+    public void clearOriginalShortDataBackup() {
+        originalShortDataBackup = null;
+    }
+
+    /**
+     * HOROS-20240407準拠: 引算 + オフセット。
+     * mask の生データから (x+offX, y+offY) 位置を差し引く。
+     * 結果は 0..65535 にクランプ（絶対値は取らない — HOROS vsubtract 相当）。
+     *
+     * @param mask        マスクフレームの DicomPix
+     * @param offX        マスクをずらすピクセル数（-30..+30 / HOROS: subCtrlOffset.x）
+     * @param offY        マスクをずらすピクセル数（-30..+30 / HOROS: subCtrlOffset.y）
+     */
+    public void subtractWithMask(DicomPix mask, int offX, int offY) {
+        if (mask == null || mask.rawShortData == null || rawShortData == null)
+            return;
+        int w = this.width;
+        int h = this.height;
+        short[] m = mask.rawShortData;
+        if (m.length < w * h)
+            return;
+        for (int y = 0; y < h; y++) {
+            int my = y + offY;
+            if (my < 0 || my >= h) {
+                // 範囲外: 0 とみなす（HOROS は境界外をスキップ）
+                int base = y * w;
+                for (int x = 0; x < w; x++)
+                    rawShortData[base + x] = (short) (rawShortData[base + x] & 0xFFFF);
+                continue;
+            }
+            for (int x = 0; x < w; x++) {
+                int mx = x + offX;
+                int diff;
+                if (mx < 0 || mx >= w) {
+                    diff = rawShortData[y * w + x] & 0xFFFF;
+                } else {
+                    int a = rawShortData[y * w + x] & 0xFFFF;
+                    int b = m[my * w + mx] & 0xFFFF;
+                    diff = a - b;
+                }
+                if (diff < 0) diff = 0;
+                if (diff > 0xFFFF) diff = 0xFFFF;
+                rawShortData[y * w + x] = (short) diff;
+            }
+        }
+        if (isGrayscale && rawShortData != null) {
+            applyWLWWInMemory();
+            thumbnailImage = null;
+        }
+    }
+
+    /**
+     * HOROS-20240407準拠: Sharpen 5x5 カーネルを in-place で適用
+     * (HOROS: ApplyConvString:@"Sharpen 5x5" 相当)
+     * カーネル:  0 -1 -1 -1 -1 -1
+     *           -1  2  2  2 -1
+     *           -1  2  8  2 -1
+     *           -1  2  2  2 -1
+     *            0 -1 -1 -1 -1 -1
+     * 合計=1 (自己重み 8 + 周辺 -1*12 + 角 0)
+     */
+    public void applySharpen5x5() {
+        if (rawShortData == null || width <= 0 || height <= 0)
+            return;
+        int w = width;
+        int h = height;
+        short[] src = rawShortData;
+        short[] dst = new short[src.length];
+        int[] kernel = { 0, -1, -1, -1, 0,
+                -1, 2, 2, 2, -1,
+                -1, 2, 8, 2, -1,
+                -1, 2, 2, 2, -1,
+                0, -1, -1, -1, 0 };
+        int kr = 2; // カーネル半径
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int sum = 0;
+                for (int dy = -kr; dy <= kr; dy++) {
+                    int yy = y + dy;
+                    if (yy < 0) yy = 0;
+                    if (yy >= h) yy = h - 1;
+                    for (int dx = -kr; dx <= kr; dx++) {
+                        int xx = x + dx;
+                        if (xx < 0) xx = 0;
+                        if (xx >= w) xx = w - 1;
+                        sum += kernel[(dy + kr) * (2 * kr + 1) + (dx + kr)]
+                                * (src[yy * w + xx] & 0xFFFF);
+                    }
+                }
+                if (sum < 0) sum = 0;
+                if (sum > 0xFFFF) sum = 0xFFFF;
+                dst[y * w + x] = (short) sum;
+            }
+        }
+        rawShortData = dst;
+        if (isGrayscale) {
+            applyWLWWInMemory();
+            thumbnailImage = null;
+        }
+    }
+
+    /**
+     * HOROS-20240407準拠: 引算OFF時、バックアップから元に戻す
+     */
+    public void restoreOriginalShortData() {
+        if (originalShortDataBackup != null) {
+            rawShortData = originalShortDataBackup;
+            if (isGrayscale) {
+                applyWLWWInMemory();
+                thumbnailImage = null;
+            }
         }
     }
 
@@ -1433,6 +1633,98 @@ public class DicomPix {
         return true;
     }
 
+    public boolean isSUVConverted() {
+        return suvConverted;
+    }
+
+    public boolean setSUVConverted(boolean converted) {
+        if (converted == suvConverted) return true;
+        if (converted) {
+            double factor = getSUVScaleFactor();
+            if (!Double.isFinite(factor) || factor <= 0) return false;
+            suvScaleFactor = factor;
+            scaleSUVWindow(factor);
+        } else {
+            scaleSUVWindow(1.0 / suvScaleFactor);
+            suvScaleFactor = 0.0;
+        }
+        suvConverted = converted;
+        if (isGrayscale && rawShortData != null) applyWLWWInMemory();
+        thumbnailImage = null;
+        return true;
+    }
+
+    public void setSUVConversionParameters(float weightKg, float doseBq, float halfLifeSeconds) {
+        if (weightKg <= 0 || doseBq <= 0 || halfLifeSeconds <= 0)
+            throw new IllegalArgumentException("SUV parameters must be positive");
+        suvParameterOverride = new float[]{weightKg, doseBq, halfLifeSeconds};
+        if (suvConverted) {
+            double nextFactor = getSUVScaleFactor();
+            if (Double.isFinite(nextFactor) && nextFactor > 0) {
+                scaleSUVWindow(nextFactor / suvScaleFactor);
+                suvScaleFactor = nextFactor;
+                if (isGrayscale && rawShortData != null) applyWLWWInMemory();
+            }
+        }
+    }
+
+    private void scaleSUVWindow(double factor) {
+        if (windowWidth > 0) windowWidth = (float) (windowWidth * factor);
+        if (windowLevel != 0) windowLevel = (float) (windowLevel * factor);
+        if (defaultWW > 0) defaultWW = (float) (defaultWW * factor);
+        if (defaultWL != 0) defaultWL = (float) (defaultWL * factor);
+    }
+
+    private double getSUVScaleFactor() {
+        if (!"BQML".equalsIgnoreCase(units)) return Double.NaN;
+        float weightKg = patientsWeight;
+        float doseBq = radionuclideTotalDose;
+        float halfLifeSeconds = halflife;
+        if (suvParameterOverride != null) {
+            weightKg = suvParameterOverride[0];
+            doseBq = suvParameterOverride[1];
+            halfLifeSeconds = suvParameterOverride[2];
+        } else {
+            if (weightKg <= 0) weightKg = com.oculus.jj.config.AppPreferences.getSUVPatientsWeight();
+            if (halfLifeSeconds <= 0) halfLifeSeconds = com.oculus.jj.config.AppPreferences.getSUVRadionuclideHalfLife() * 60.0f;
+        }
+        double elapsedSeconds = 0.0;
+        if (!"ADMIN".equalsIgnoreCase(decayCorrection)) {
+            if (injectionTimeMillis == Long.MIN_VALUE || acquisitionTimeMillis == Long.MIN_VALUE) return Double.NaN;
+            elapsedSeconds = Math.max(0.0, (acquisitionTimeMillis - injectionTimeMillis) / 1000.0);
+        }
+        return calculateSUVScaleFactor(weightKg, doseBq, halfLifeSeconds, elapsedSeconds);
+    }
+
+    static double calculateSUVScaleFactor(double weightKg, double doseBq, double halfLifeSeconds,
+            double elapsedSeconds) {
+        if (!Double.isFinite(weightKg) || !Double.isFinite(doseBq) || !Double.isFinite(halfLifeSeconds)
+                || !Double.isFinite(elapsedSeconds) || weightKg <= 0 || doseBq <= 0
+                || halfLifeSeconds <= 0 || elapsedSeconds < 0) return Double.NaN;
+        double decayedDose = doseBq * Math.pow(0.5, elapsedSeconds / halfLifeSeconds);
+        return weightKg * 1000.0 / decayedDose;
+    }
+
+    private static long dicomDateTime(org.dcm4che3.data.Attributes attrs, int dateTimeTag,
+            int dateTag, int timeTag, int fallbackDateTag, int fallbackTimeTag) {
+        java.util.Date dateTime = attrs.getDate(dateTimeTag);
+        if (dateTime != null) return dateTime.getTime();
+        java.util.Date date = attrs.getDate(dateTag);
+        java.util.Date time = attrs.getDate(timeTag);
+        if (date == null) date = attrs.getDate(fallbackDateTag);
+        if (time == null) time = attrs.getDate(fallbackTimeTag);
+        if (date == null || time == null) return Long.MIN_VALUE;
+        java.util.Calendar dateCalendar = java.util.Calendar.getInstance();
+        dateCalendar.setTime(date);
+        java.util.Calendar timeCalendar = java.util.Calendar.getInstance();
+        timeCalendar.setTime(time);
+        dateCalendar.set(java.util.Calendar.HOUR_OF_DAY, timeCalendar.get(java.util.Calendar.HOUR_OF_DAY));
+        dateCalendar.set(java.util.Calendar.MINUTE, timeCalendar.get(java.util.Calendar.MINUTE));
+        dateCalendar.set(java.util.Calendar.SECOND, timeCalendar.get(java.util.Calendar.SECOND));
+        dateCalendar.set(java.util.Calendar.MILLISECOND, timeCalendar.get(java.util.Calendar.MILLISECOND));
+        return dateCalendar.getTimeInMillis();
+    }
+
     // --- SUV property getters (HOROS-20240407準拠: DCMPix.h) ---
     public float getPatientsWeight() { return patientsWeight; }
     public String getUnits() { return units; }
@@ -1598,6 +1890,8 @@ public class DicomPix {
 
             double total = 0;
             double sumSq = 0;
+            double sumCube = 0;
+            double sumFourth = 0;
             double sumArea = 0;
             float min = Float.MAX_VALUE;
             float max = -Float.MAX_VALUE;
@@ -1615,6 +1909,8 @@ public class DicomPix {
 
                         total += val;
                         sumSq += (val * val);
+                        sumCube += (val * val * val);
+                        sumFourth += (val * val) * (val * val);
                         if (val < min)
                             min = val;
                         if (val > max)
@@ -1634,6 +1930,12 @@ public class DicomPix {
                 if (count > 1) {
                     dev = (float) Math.sqrt((sumSq - (total * total) / count) / (count - 1));
                 }
+                // HOROS Preferences Viewers: "Compute Skewness and Kurtosis for ROI"
+                // 歪度（標準化3階積矩）/ 尖度（標準化4階積矩）を計算し、設定が有効な場合のみ反映する
+                if (dev > 0 && count > 2 && com.oculus.jj.config.AppPreferences.getBool("viewers.skewKurt", false)) {
+                    double[] sk = computeSkewKurt(total, sumSq, sumCube, sumFourth, count);
+                    roi.setSkewKurt(sk[0], sk[1]);
+                }
                 // 第5引数 (total) には、UI表示の便宜上 $mm^2$ 単位の面積を渡す
                 // HOROSの慣習に従い、rtotalは面積を保持する
                 roi.setStatistics(mean, max, min, dev, (float) sumArea, rescaleType);
@@ -1643,6 +1945,24 @@ public class DicomPix {
                 roi.setStatsCalculating(false);
             }
         }
+    }
+
+    /**
+     * 歪度・尖度を計算する（標準化積矩定義）。
+     * 戻り値は [skewness, kurtosis]。母集団2次モーメントが0以下なら [0, 0]。
+     * 引数は合計値（sum, sumSq, sumCube, sumFourth）とサンプル数。
+     */
+    public static double[] computeSkewKurt(double sum, double sumSq, double sumCube, double sumFourth, long count) {
+        if (count <= 0) return new double[]{0, 0};
+        double m = sum / count;
+        double m2 = sumSq / count - m * m;
+        if (m2 <= 0) return new double[]{0, 0};
+        double s2 = sumSq / count;
+        double s3 = sumCube / count;
+        double s4 = sumFourth / count;
+        double m3 = s3 - 3 * m * s2 + 2 * m * m * m;
+        double m4 = s4 - 4 * m * s3 + 6 * m * m * s2 - 3 * m * m * m * m;
+        return new double[]{m3 / Math.pow(m2, 1.5), m4 / (m2 * m2)};
     }
 
     /**
@@ -1657,9 +1977,14 @@ public class DicomPix {
         if (x < 0 || x >= width || y < 0 || y >= height)
             return 0.0f;
 
+        if (rawShortData != null && rawShortData.length >= width * height) {
+            int raw = rawShortData[y * width + x] & 0xFFFF;
+            float modalityValue = (isSigned ? (short) raw : raw) * rescaleSlope + rescaleIntercept;
+            return suvConverted ? (float) (modalityValue * suvScaleFactor) : modalityValue;
+        }
+
         BufferedImage img = getBufferedImage();
-        if (img == null)
-            return 0.0f;
+        if (img == null) return 0.0f;
 
         try {
             // DataBufferから生の値を直接取得を試みる (HU計算のために重要)
@@ -1687,7 +2012,15 @@ public class DicomPix {
         return val;
     }
 
-    /**
+        /**
+     * サムネイルを無効化（次回 getThumbnailImage() 時に再生成される）
+     * HOROS-20240407準拠: rebuildThumbnails: (BrowserController.m)
+     */
+    public void invalidateThumbnail() {
+        this.thumbnailImage = null;
+    }
+
+/**
      * サムネイル画像を取得
      */
     public BufferedImage getThumbnailImage() {
@@ -2175,4 +2508,73 @@ public class DicomPix {
 
     /** 融合状態を取得 */
     public boolean hasFusion() { return fusionOverlayPix != null; }
+
+    // ── Segmentation Overlay API (HOROS Grow Region 2D連動表示) ──
+
+    /**
+     * 本スライスのセグメンテーションマスクオーバーレイを設定。
+     *
+     * @param mask   本スライスのマスク（幅×高さ、null で解除）
+     * @param width  スライス幅
+     * @param height スライス高さ
+     * @param color  強調色
+     * @param alpha  不透明度 0.0..1.0
+     */
+    public void setSegOverlay(boolean[] mask, int width, int height, java.awt.Color color, float alpha) {
+        if (mask == null || width <= 0 || height <= 0 || mask.length < width * height) {
+            clearSegOverlay();
+            return;
+        }
+        this.segMaskSlice = mask;
+        if (color != null) {
+            this.segColor = color;
+        }
+        this.segAlpha = Math.max(0f, Math.min(1f, alpha));
+        this.segCached = null;
+    }
+
+    /** セグメンテーションオーバーレイを解除。 */
+    public void clearSegOverlay() {
+        this.segMaskSlice = null;
+        this.segCached = null;
+    }
+
+    /** セグメンテーションオーバーレイの有効状態を取得。 */
+    public boolean hasSegOverlay() {
+        return segMaskSlice != null;
+    }
+
+    /**
+     * 描画用半透明マスク画像を取得（初回は生成、以降キャッシュ）。
+     */
+    public BufferedImage getSegOverlayImage() {
+        if (segMaskSlice == null) {
+            return null;
+        }
+        int w = 0, h = 0;
+        BufferedImage base = getBufferedImageNoLoad();
+        if (base != null) {
+            w = base.getWidth();
+            h = base.getHeight();
+        } else {
+            int len = segMaskSlice.length;
+            w = (int) Math.round(Math.sqrt(len));
+            h = len / Math.max(1, w);
+        }
+        if (w <= 0 || h <= 0) {
+            return null;
+        }
+        if (segCached != null && segCached.getWidth() == w && segCached.getHeight() == h) {
+            return segCached;
+        }
+        BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+        int[] px = ((java.awt.image.DataBufferInt) img.getRaster().getDataBuffer()).getData();
+        int a = Math.round(segAlpha * 255);
+        int rgb = (segColor.getRed() << 16) | (segColor.getGreen() << 8) | segColor.getBlue();
+        for (int i = 0; i < w * h && i < segMaskSlice.length; i++) {
+            px[i] = segMaskSlice[i] ? (a << 24) | rgb : 0;
+        }
+        segCached = img;
+        return img;
+    }
 }

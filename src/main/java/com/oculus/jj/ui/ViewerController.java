@@ -694,6 +694,10 @@ public class ViewerController extends JFrame {
         inhibitTiling = b;
     }
 
+    public static boolean getInhibitTiling() {
+        return inhibitTiling;
+    }
+
     public static void tileWindows() {
         if (inhibitTiling) {
             return;
@@ -844,6 +848,97 @@ public class ViewerController extends JFrame {
     }
 
     /**
+     * 指定されたグリッド (rows × cols) でウィンドウをタイル配置する。
+     *
+     * HOROS-20240407準拠: WindowLayoutManager.windowsRowsForHangingProtocol: /
+     * windowsColumnsForHangingProtocol: (75-106行目) + AppController.m 5105-5140行目の
+     * "fixed rows/cols 優先" 分岐。Hanging Protocol からの明示的なグリッド指定を受け取る
+     * オーバーロード。rows/cols が 1 以下の場合は自動計算版 {@link #tileWindows()} と同等。
+     */
+    public static void tileWindows(int fixedRows, int fixedCols) {
+        if (inhibitTiling) {
+            return;
+        }
+        List<ViewerController> viewers = getDisplayed2DViewers();
+        if (viewers.isEmpty()) {
+            return;
+        }
+
+        viewers.sort((v1, v2) -> {
+            int y1 = v1.getY();
+            int y2 = v2.getY();
+            if (Math.abs(y1 - y2) > 50) {
+                return Integer.compare(y1, y2);
+            }
+            return Integer.compare(v1.getX(), v2.getX());
+        });
+
+        int rows = Math.max(1, fixedRows);
+        int cols = Math.max(1, fixedCols);
+        // 指定グリッドの cell 数がビューワー数に満たない場合は、cell 数を満たすまで拡張
+        while (rows * cols < viewers.size()) {
+            cols++;
+        }
+
+        tileWindowsAt(viewers, rows, cols);
+    }
+
+    /**
+     * 既計算の rows/cols を用いてグリッド配置を行う共通ルーチン。
+     */
+    private static void tileWindowsAt(List<ViewerController> viewers, int rows, int cols) {
+        GraphicsEnvironment ge = GraphicsEnvironment.getLocalGraphicsEnvironment();
+        GraphicsDevice gd = ge.getDefaultScreenDevice();
+        Rectangle screenBounds = gd.getDefaultConfiguration().getBounds();
+        java.awt.Insets insets = java.awt.Toolkit.getDefaultToolkit().getScreenInsets(gd.getDefaultConfiguration());
+
+        java.util.prefs.Preferences prefs = java.util.prefs.Preferences.userNodeForPackage(ViewerController.class);
+        boolean useToolbarPanel = prefs.getBoolean("USETOOLBARPANEL", true);
+        boolean useFloatingThumbnails = prefs.getBoolean("UseFloatingThumbnailsList", true);
+        int toolbarHeight = useToolbarPanel ? ToolbarPanel.exposedHeight() : 0;
+        int thumbnailWidth = useFloatingThumbnails ? ThumbnailsListPanel.getFixedWidth() : 0;
+
+        int availX = screenBounds.x + insets.left + thumbnailWidth;
+        int availY = screenBounds.y + insets.top + toolbarHeight;
+        int availWidth = screenBounds.width - insets.left - insets.right - thumbnailWidth;
+        int availHeight = screenBounds.height - insets.top - insets.bottom - toolbarHeight;
+
+        int viewerCount = viewers.size();
+        int cellWidth = availWidth / cols;
+        int cellHeight = availHeight / rows;
+
+        for (int i = 0; i < viewerCount; i++) {
+            ViewerController v = viewers.get(i);
+            int row = i / cols;
+            int col = i % cols;
+
+            int x = availX + col * cellWidth;
+            int y = availY + row * cellHeight;
+            int w = cellWidth;
+            int h = cellHeight;
+
+            // HOROS-20240407準拠: StrechWindowsロジック (AppController.m 4582行目相当)
+            // 最後の行（下に行がない）は垂直方向に引き伸ばして隙間を埋める
+            if (i + cols >= viewerCount) {
+                h = availHeight - (y - availY);
+            }
+
+            v.setBounds(x, y, w, h);
+
+            final ViewerController finalV = v;
+            SwingUtilities.invokeLater(() -> {
+                if (finalV.imageView != null) {
+                    finalV.imageView.scaleToFit();
+                    finalV.imageView.repaint();
+                }
+            });
+            v.toFront();
+        }
+
+        refreshAllThumbnails();
+    }
+
+    /**
      * 全てのオープンされているビューワーのサムネイル表示を更新
      */
     public static void refreshAllThumbnails() {
@@ -988,6 +1083,16 @@ public class ViewerController extends JFrame {
      */
     public void loadSeriesUp() {
         loadSeriesRelative(-1);
+    }
+
+    public void setSeriesListVisible(boolean visible) {
+        java.util.prefs.Preferences.userNodeForPackage(ThumbnailsListPanel.class)
+                .putBoolean("SeriesListVisible", visible);
+        ThumbnailsListPanel panel = ThumbnailsListPanel.getInstanceForScreenIndex(0);
+        if (panel != null) {
+            panel.setThumbnailsView(visible ? previewMatrixScrollView : null, this);
+            if (visible) panel.setVisible(true);
+        }
     }
 
     /**
@@ -1432,6 +1537,17 @@ public class ViewerController extends JFrame {
      * SwingのJMenuBar/JMenuItemは1つの場所にしか所属できないため、新しいインスタンスを作成する必要がある
      */
     public static javax.swing.JMenuBar replicateMenuBar(javax.swing.JMenuBar original) {
+        return replicateMenuBar(original, null);
+    }
+
+    /**
+     * HOROS-20240407準拠: 指定されたウィンドウ（ViewerController / Viewer3DController / MPRController / CPRController）向けの
+     * メニューバーを複製し、ウィンドウ毎の Responder Chain + validateMenuItem: 相当の動的グレーアウト検証を設定する。
+     */
+    public static javax.swing.JMenuBar replicateMenuBar(javax.swing.JMenuBar original, java.awt.Window ownerWindow) {
+        if (original != null) {
+            return replicateMenuBarWithValidation(original, ownerWindow);
+        }
         javax.swing.JMenuBar copy = new javax.swing.JMenuBar();
         for (int i = 0; i < original.getMenuCount(); i++) {
             javax.swing.JMenu menu = original.getMenu(i);
@@ -1469,6 +1585,83 @@ public class ViewerController extends JFrame {
     }
 
     /** Tile all 3D viewer windows in a grid layout */
+    private static javax.swing.JMenuBar replicateMenuBarWithValidation(javax.swing.JMenuBar original, java.awt.Window ownerWindow) {
+        javax.swing.JMenuBar copy = new javax.swing.JMenuBar();
+        if (ownerWindow != null) {
+            copy.putClientProperty("horosOwnerWindow", ownerWindow);
+        }
+        for (int i = 0; i < original.getMenuCount(); i++) {
+            javax.swing.JMenu menu = original.getMenu(i);
+            if (menu != null) {
+                copy.add(replicateMenuWithValidation(menu, ownerWindow));
+            }
+        }
+        BrowserController.attachMenuValidation(copy, ownerWindow);
+        BrowserController.validateMenuBar(copy, ownerWindow);
+        return copy;
+    }
+
+    private static javax.swing.JMenu replicateMenuWithValidation(javax.swing.JMenu original, java.awt.Window ownerWindow) {
+        javax.swing.JMenu copy = new javax.swing.JMenu(original.getText());
+        copy.setForeground(Color.BLACK);
+        copy.setEnabled(original.isEnabled());
+        Object menuAction = original.getClientProperty("horosAction");
+        if (menuAction != null) {
+            copy.putClientProperty("horosAction", menuAction);
+        }
+        if (ownerWindow != null) {
+            copy.putClientProperty("horosOwnerWindow", ownerWindow);
+        }
+        for (int i = 0; i < original.getMenuComponentCount(); i++) {
+            java.awt.Component item = original.getMenuComponent(i);
+            if (item instanceof javax.swing.JSeparator || item instanceof javax.swing.JPopupMenu.Separator) {
+                copy.addSeparator();
+            } else if (item instanceof javax.swing.JMenu) {
+                copy.add(replicateMenuWithValidation((javax.swing.JMenu) item, ownerWindow));
+            } else if (item instanceof javax.swing.JMenuItem) {
+                javax.swing.JMenuItem originalItem = (javax.swing.JMenuItem) item;
+                final javax.swing.JMenuItem itemCopy;
+                final String actionKey = (String) originalItem.getClientProperty("horosAction");
+                if (originalItem instanceof javax.swing.JCheckBoxMenuItem) {
+                    javax.swing.JCheckBoxMenuItem originalCb = (javax.swing.JCheckBoxMenuItem) originalItem;
+                    javax.swing.JCheckBoxMenuItem cbCopy =
+                            new javax.swing.JCheckBoxMenuItem(originalItem.getText(), originalCb.isSelected());
+                    cbCopy.addActionListener(e -> {
+                        if (!"subCtrlOnOff".equals(actionKey)) {
+                            originalCb.setSelected(cbCopy.isSelected());
+                        }
+                        for (java.awt.event.ActionListener al : originalItem.getActionListeners()) {
+                            al.actionPerformed(e);
+                        }
+                        cbCopy.setSelected(originalCb.isSelected());
+                    });
+                    itemCopy = cbCopy;
+                } else {
+                    itemCopy = new javax.swing.JMenuItem(originalItem.getText());
+                    for (java.awt.event.ActionListener al : originalItem.getActionListeners()) {
+                        itemCopy.addActionListener(al);
+                    }
+                    for (java.awt.event.MouseListener ml : originalItem.getMouseListeners()) {
+                        if (ml instanceof java.awt.event.MouseAdapter) {
+                            itemCopy.addMouseListener(ml);
+                        }
+                    }
+                }
+                itemCopy.setForeground(UIStyle.TEXT_COLOR);
+                itemCopy.setAccelerator(originalItem.getAccelerator());
+                itemCopy.setEnabled(originalItem.isEnabled());
+                if (actionKey != null) {
+                    itemCopy.putClientProperty("horosAction", actionKey);
+                }
+                if (ownerWindow != null) {
+                    itemCopy.putClientProperty("horosOwnerWindow", ownerWindow);
+                }
+                copy.add(itemCopy);
+            }
+        }
+        return copy;
+    }
+
     public static void tile3DWindows() {
         java.util.List<ViewerController> viewers = ViewerController.getDisplayedViewers();
         int count = viewers.size();

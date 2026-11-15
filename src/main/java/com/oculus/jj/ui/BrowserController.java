@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.prefs.Preferences;
 
 import com.oculus.jj.model.DicomSeries;
+import com.oculus.jj.model.DicomStudy;
 import javax.swing.JFrame;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
@@ -106,11 +107,16 @@ public class BrowserController extends JFrame {
     // HOROS-20240407準拠: アニメーションタイマー
     private javax.swing.Timer animationTimer;
 
+    // P-G: プレビューパネルの 3D/4D モードボタン（HOROS MainMenu.xib 3193-3202行目相当）
+    private JRadioButton preview3DButton;
+    private JRadioButton preview4DButton;
+
     // HOROS-20240407準拠: IBOutlet PreviewView *imageView; (146行目)
     private PreviewView imageView;
 
     // HOROS-20240407準拠: IBOutlet NSTableView *albumTable; (133行目)
     private AlbumTableView albumTable;
+    private volatile int allStudiesAlbumCount;
 
     // HOROS-20240407準拠: IBOutlet NSTableView *_sourcesTableView; (138行目)
     private javax.swing.JTable sourcesTableView;
@@ -184,6 +190,18 @@ public class BrowserController extends JFrame {
     private javax.swing.JMenu viewer3DMenu; // 3D Viewerメニューへの参照（updateForViewType用）
     private javax.swing.JMenu convolutionMenu; // Convolution Filtersメニューへの参照（rebuild用）
 
+    // --- HOROS-20240407 Subtraction state ---
+    // subCtrlOnOff / subSharpen / subCtrlNewMask / subCtrlOffset / subCtrlSliders / subSumSlider
+    // 参照: HOROS ViewerController.m:9827 subCtrlOnOff:, 9875 subCtrlNewMask:,
+    //       9910 subCtrlOffset:, 10136 subCtrlSliders:, 10173 subSumSlider:, 10211 subSharpen:
+    private javax.swing.JCheckBoxMenuItem subCtrlOnOffItem; // Subtract (toggle)
+    private javax.swing.JCheckBoxMenuItem subSharpenItem; // Sharpen (toggle)
+    private int subCtrlMaskIndex = -1; // HOROS: subCtrlMaskID (0-based)
+    private int subCtrlOffsetX = 0; // HOROS: subCtrlOffset.x
+    private int subCtrlOffsetY = 0; // HOROS: subCtrlOffset.y
+    private int subCtrlSum = 1; // HOROS: subCtrlSum (1..10)
+    private boolean subCtrlSharpenOn = false;
+
     /**
      * HOROS-20240407準拠: ビュータイプに基づいてメニュー項目をグレーアウト/非表示にする
      */
@@ -226,6 +244,9 @@ public class BrowserController extends JFrame {
         if (getJMenuBar() instanceof MainMenuBar) {
             MainMenuBar mainMenuBar = (MainMenuBar) getJMenuBar();
             mainMenuBar.updateForViewType(viewType);
+        }
+        if (getJMenuBar() != null) {
+            validateMenuBarForWindow(getJMenuBar(), this);
         }
     }
 
@@ -279,6 +300,9 @@ public class BrowserController extends JFrame {
     // HOROS-20240407準拠: NSImage *notFoundImage; (230行目)
     private javax.swing.ImageIcon notFoundImage;
 
+    // HOROS-20240407準拠: BonjourBrowser *bonjourBrowser; (BrowserController.h)
+    private BonjourBrowser bonjourBrowser;
+
     private javax.swing.ImageIcon createNotFoundImage() {
         // HOROS-20240407準拠: 70x70のグレーの矩形をデフォルトとする
         java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(70, 70,
@@ -324,6 +348,10 @@ public class BrowserController extends JFrame {
                 refreshDatabase(this);
             });
         }
+        SwingUtilities.invokeLater(() -> QueryController.resumeSavedAutoQuery(this));
+
+        // Bonjourブラウザの初期化（Bonjour/Zeroconfサービス発見）
+        this.bonjourBrowser = new BonjourBrowser(this);
     }
 
     /**
@@ -1144,13 +1172,54 @@ public class BrowserController extends JFrame {
         animationSlider = new JSlider(JSlider.HORIZONTAL, 0, 0, 0);
         animationSlider.setEnabled(false);
         // Playチェックボックスの左隣に配置（幅294pxのまま）
-        animationSlider.setBounds(611 - 60 - 294, 2, 294, 16);
+        // HOROS-20240407準拠: MainMenu.xib 3193-3213行目 - 3D/4D ラジオボタン + "Open all 4D Series" ボタン
+        // 配置: [ 3D ] [ 4D ] [ Open all 4D Series ] [ animationSlider 200px ] [ Play ]
+        final javax.swing.ButtonGroup modeGroup = new javax.swing.ButtonGroup();
+        preview3DButton = new JRadioButton("3D");
+        preview4DButton = new JRadioButton("4D");
+        java.awt.Font tinyFont = new java.awt.Font("SansSerif", java.awt.Font.PLAIN, 9);
+        preview3DButton.setFont(tinyFont);
+        preview4DButton.setFont(tinyFont);
+        preview3DButton.setOpaque(false);
+        preview4DButton.setOpaque(false);
+        preview3DButton.setFocusPainted(false);
+        preview4DButton.setFocusPainted(false);
+        modeGroup.add(preview3DButton);
+        modeGroup.add(preview4DButton);
+        boolean want4D = java.util.prefs.Preferences.userNodeForPackage(BrowserController.class)
+                .getBoolean("Preview4DMode", false);
+        (want4D ? preview4DButton : preview3DButton).setSelected(true);
+        preview4DButton.addActionListener(e -> {
+            java.util.prefs.Preferences.userNodeForPackage(BrowserController.class).putBoolean("Preview4DMode", true);
+        });
+        preview3DButton.addActionListener(e -> {
+            java.util.prefs.Preferences.userNodeForPackage(BrowserController.class).putBoolean("Preview4DMode", false);
+        });
+
+        javax.swing.JButton open4DButton = new javax.swing.JButton(LanguageManager.get("menu_4d_open_all", "Open all 4D Series"));
+        open4DButton.setFont(tinyFont);
+        open4DButton.setOpaque(false);
+        open4DButton.setBorderPainted(false);
+        open4DButton.setFocusPainted(false);
+        open4DButton.addActionListener(e -> movieViewerDICOM(null));
+
+        // animationSliderは幅を縮め、3D/4Dボタン群の右に収める（200px）
+        animationSlider.setBounds(611 - 60 - 200, 2, 200, 16);
         animationSlider.addChangeListener(e -> {
             // HOROS-20240407準拠: スライダーの値が変更されたときにpreviewSliderActionを呼び出す
             // getValueIsAdjusting()のチェックを削除して、常にpreviewSliderActionを呼び出す
             previewSliderAction(animationSlider);
         });
         rightStatusPanel.add(animationSlider);
+
+        // ボタン群を animationSlider の左に配置（null layout で手動バインド）
+        // 配置 (右パネル幅611): 3D[151,30] 4D[185,30] Open-all-4D[219,128] slider[351,200] Play[551,60]
+        preview3DButton.setBounds(151, 2, 30, 18);
+        preview4DButton.setBounds(185, 2, 30, 18);
+        open4DButton.setBounds(219, 2, 128, 18);
+        rightStatusPanel.add(preview3DButton);
+        rightStatusPanel.add(preview4DButton);
+        rightStatusPanel.add(open4DButton);
 
         // HOROS-20240407準拠: BrowserController.m 13889行目
         // [NSTimer scheduledTimerWithTimeInterval: 0.15 target:self
@@ -1221,6 +1290,13 @@ public class BrowserController extends JFrame {
             searchField.addActionListener(e -> {
                 // HOROS-20240407準拠: 検索を実行してアウトラインビューを更新
                 outlineViewRefresh();
+                if (com.oculus.jj.config.AppPreferences.getBool("ondemand.active", false)
+                        && com.oculus.jj.config.AppPreferences.getBool("ondemand.useToolbarSearch", true)
+                        && !searchField.getText().trim().isEmpty()) {
+                    int searchType = browserToolbar.getSearchTypeCombo() == null
+                            ? 0 : browserToolbar.getSearchTypeCombo().getSelectedIndex();
+                    QueryController.getInstance().setToolbarSearchAndQuery(searchField.getText().trim(), searchType);
+                }
             });
 
             // HOROS-20240407準拠: NSSearchFieldのリアルタイム検索（ディレイ付き）を再現
@@ -1885,6 +1961,20 @@ public class BrowserController extends JFrame {
                         continue;
                     }
 
+                    if (com.oculus.jj.config.AppPreferences.getInt("cddvd.contentMode", 1) == 1) {
+                        List<java.nio.file.Path> indexedFiles = java.util.Collections.emptyList();
+                        try {
+                            indexedFiles = com.oculus.jj.model.DicomDirectoryUtils.referencedFiles(file.toPath());
+                        } catch (Exception ex) {
+                            // Fall through to Scan Mode only when the preference allows it.
+                        }
+                        if (!indexedFiles.isEmpty()) {
+                            for (java.nio.file.Path indexedFile : indexedFiles) filesArray.add(indexedFile.toString());
+                            continue;
+                        }
+                        if (!com.oculus.jj.config.AppPreferences.getBool("cddvd.switchToScanWhenEmpty", true)) continue;
+                    }
+
                     // HOROS-20240407準拠: BrowserController.m 886行目
                     // NSDirectoryEnumerator *enumer = [[NSFileManager defaultManager]
                     // enumeratorAtPath: filename];
@@ -1968,7 +2058,7 @@ public class BrowserController extends JFrame {
             Map<String, Object> options = new HashMap<>();
             // HOROS-20240407準拠: BrowserController.m 997行目
             // [[NSUserDefaults standardUserDefaults] objectForKey: @"onlyDICOM"]
-            // options.put("onlyDICOM", ...);
+            options.put("onlyDICOM", com.oculus.jj.config.AppPreferences.getBool("database.dicomOnly", true));
             options.put("async", true); // HOROS-20240407準拠: [NSNumber numberWithBool: YES], @"async"
             options.put("addToAlbum", true); // HOROS-20240407準拠: [NSNumber numberWithBool: YES], @"addToAlbum"
             options.put("selectStudy", true); // HOROS-20240407準拠: [NSNumber numberWithBool: YES], @"selectStudy"
@@ -2251,10 +2341,6 @@ public class BrowserController extends JFrame {
             return;
         }
 
-        // HOROS-20240407準拠: BOOL COPYDATABASE = [[NSUserDefaults standardUserDefaults]
-        // boolForKey: @"COPYDATABASE"]; (2196行目)
-        boolean copyDatabase = false;
-
         // HOROS-20240407準拠: NSMutableArray *newFilesToCopyList = [NSMutableArray
         // arrayWithCapacity: [filesInput count]]; (2208行目)
         List<String> newFilesToCopyList = new ArrayList<>();
@@ -2269,10 +2355,8 @@ public class BrowserController extends JFrame {
             }
         }
 
-        boolean copyFiles = false;
-        if (copyDatabase && !newFilesToCopyList.isEmpty()) {
-            copyFiles = true;
-        }
+        int copyMode = com.oculus.jj.config.AppPreferences.getInt("database.copyMode", 2);
+        boolean copyFiles = !newFilesToCopyList.isEmpty() && shouldCopyImportedFiles(newFilesToCopyList, inPath, copyMode);
 
         // HOROS-20240407準拠: if( [[options objectForKey: @"async"] boolValue]) (2282行目)
         boolean async = options != null && Boolean.TRUE.equals(options.get("async"));
@@ -2286,6 +2370,7 @@ public class BrowserController extends JFrame {
             }
             dict.put("filesInput", filesInput); // HOROS-20240407準拠: filesInputをそのまま使用（newFilesToCopyListではなく）
             dict.put("copyFiles", copyFiles);
+            dict.put("onlyDICOM", com.oculus.jj.config.AppPreferences.getBool("database.dicomOnly", true));
 
             // HOROS-20240407準拠: NSThread *t = [[[NSThread alloc]
             // initWithTarget:_database.independentDatabase
@@ -2325,6 +2410,33 @@ public class BrowserController extends JFrame {
             // 同期処理の場合は、Waitスプラッシュを表示してから処理を実行
             // 現在は非同期処理のみをサポート
             // 同期処理が必要な場合は、async=falseを設定して呼び出す
+        }
+    }
+
+    private boolean shouldCopyImportedFiles(List<String> files, String databasePath, int copyMode) {
+        if (copyMode == 0) return true;
+        if (copyMode == 2) {
+            final int[] answer = {JOptionPane.NO_OPTION};
+            Runnable prompt = () -> answer[0] = JOptionPane.showConfirmDialog(this,
+                    LanguageManager.get("prefs.db.copy_ask_prompt", "Copy imported files into the database folder?"),
+                    LanguageManager.get("prefs.db.filemgmt", "File Management"), JOptionPane.YES_NO_OPTION);
+            if (SwingUtilities.isEventDispatchThread()) prompt.run();
+            else {
+                try { SwingUtilities.invokeAndWait(prompt); }
+                catch (Exception ex) { return false; }
+            }
+            return answer[0] == JOptionPane.YES_OPTION;
+        }
+
+        try {
+            java.nio.file.FileStore databaseStore = java.nio.file.Files.getFileStore(java.nio.file.Paths.get(databasePath));
+            for (String file : files) {
+                java.nio.file.FileStore sourceStore = java.nio.file.Files.getFileStore(java.nio.file.Paths.get(file));
+                if (!databaseStore.equals(sourceStore)) return true;
+            }
+            return false;
+        } catch (Exception ex) {
+            return true;
         }
     }
 
@@ -2374,6 +2486,9 @@ public class BrowserController extends JFrame {
                             } catch (Exception e) {
                                 e.printStackTrace();
                             }
+                        } else if (Boolean.TRUE.equals(selectedAlbum.isSmartAlbum())) {
+                            List<com.oculus.jj.model.DicomStudy> matching = selectedAlbum.evaluate(database.getAllStudies());
+                            if (matching != null) outlineViewArray.addAll(matching);
                         } else if (selectedAlbum.getStudies() != null) {
                             // HOROS-20240407準拠: 通常のアルバムの場合はアルバムのスタディを表示
                             outlineViewArray.addAll(selectedAlbum.getStudies());
@@ -3577,11 +3692,21 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (void)addAlbum: (id) sender (BrowserController.m)
      */
     public void addAlbum(Object sender) {
-        if (database != null) {
-            // 新しいアルバムを作成してデータベースに追加
-            // DicomAlbum album = new DicomAlbum("New Album");
-            // database.addAlbum(album);
+        DicomDatabase db = DicomDatabase.activeLocalDatabase();
+        if (db == null) {
+            infoFmt(LanguageManager.get("db.album.no_db", "No active database."),
+                    LanguageManager.get("db.album.add.title", "Add Album"));
+            return;
         }
+        String name = JOptionPane.showInputDialog(this,
+                LanguageManager.get("db.album.name", "Album name"), "New Album");
+        if (name == null || name.trim().isEmpty()) {
+            return;
+        }
+        db.addAlbum(new com.oculus.jj.model.DicomAlbum(name.trim()));
+        db.save();
+        refreshAlbums();
+        infoFmt(name.trim(), LanguageManager.get("db.album.add.done", "Album added"));
     }
 
     /**
@@ -3589,10 +3714,60 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (void)addSmartAlbum: (id) sender (BrowserController.m)
      */
     public void addSmartAlbum(Object sender) {
-        if (database != null) {
-            // 新しいスマートアルバムを作成してデータベースに追加
-            // DicomAlbum album = new DicomAlbum("New Smart Album", "predicate");
-            // database.addAlbum(album);
+        DicomDatabase db = DicomDatabase.activeLocalDatabase();
+        if (db == null) {
+            infoFmt(LanguageManager.get("db.album.no_db", "No active database."),
+                    LanguageManager.get("db.album.smart.title", "Add Smart Album"));
+            return;
+        }
+        String name = JOptionPane.showInputDialog(this,
+                LanguageManager.get("db.album.name", "Album name"), "Smart Album");
+        if (name == null || name.trim().isEmpty()) {
+            return;
+        }
+        String predicate = JOptionPane.showInputDialog(this,
+                LanguageManager.get("db.album.predicate", "Filter predicate"), "modality == 'CT'");
+        if (predicate == null) predicate = "";
+        db.addAlbum(new com.oculus.jj.model.DicomAlbum(name.trim(), predicate));
+        db.save();
+        refreshAlbums();
+        infoFmt(name.trim(), LanguageManager.get("db.album.smart.done", "Smart album added"));
+    }
+
+    public void addSelectedStudiesToAlbum(Object sender) {
+        DicomDatabase db = DicomDatabase.activeLocalDatabase();
+        List<Object> selected = databaseOutline != null ? databaseOutline.getSelectedItems()
+                : java.util.Collections.emptyList();
+        if (db == null || selected.isEmpty()) {
+            infoFmt(LanguageManager.get("db.album.add_studies.none", "Select one or more studies or series first."),
+                    LanguageManager.get("db.album.add_studies.title", "Add Studies to Album"));
+            return;
+        }
+        List<com.oculus.jj.model.DicomAlbum> candidates = new ArrayList<>();
+        for (com.oculus.jj.model.DicomAlbum album : db.getAlbums()) {
+            if (album != null && !Boolean.TRUE.equals(album.isSmartAlbum())
+                    && album.getName() != null && !"Database".equals(album.getName())) {
+                candidates.add(album);
+            }
+        }
+        if (candidates.isEmpty()) {
+            infoFmt(LanguageManager.get("db.album.add_studies.no_albums", "Create a regular album first."),
+                    LanguageManager.get("db.album.add_studies.title", "Add Studies to Album"));
+            return;
+        }
+        Object target = JOptionPane.showInputDialog(this,
+                LanguageManager.get("db.album.add_studies.select", "Choose an album:"),
+                LanguageManager.get("db.album.add_studies.title", "Add Studies to Album"),
+                JOptionPane.QUESTION_MESSAGE, null, candidates.toArray(), candidates.get(0));
+        if (!(target instanceof com.oculus.jj.model.DicomAlbum)) return;
+        try {
+            db.addStudies(selected, target);
+            refreshAlbums();
+            infoFmt(String.valueOf(selected.size()),
+                    LanguageManager.get("db.album.add_studies.done", "Selected items added to album."));
+        } catch (Exception ex) {
+            infoFmt(String.valueOf(ex.getMessage()),
+                    LanguageManager.get("db.album.add_studies.fail", "Failed to add studies to album."));
         }
     }
 
@@ -3601,8 +3776,24 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (void)removeAlbum: (id) album (BrowserController.m)
      */
     public void removeAlbum(Object album) {
-        if (database != null) {
-            // database.removeAlbum(album);
+        DicomDatabase db = DicomDatabase.activeLocalDatabase();
+        if (db == null || album == null) {
+            infoFmt(LanguageManager.get("db.album.no_db", "No active database."),
+                    LanguageManager.get("db.album.remove.title", "Delete Album"));
+            return;
+        }
+        com.oculus.jj.model.DicomAlbum target = (album instanceof com.oculus.jj.model.DicomAlbum)
+                ? (com.oculus.jj.model.DicomAlbum) album : null;
+        if (target == null) {
+            infoFmt(LanguageManager.get("db.album.remove.invalid", "Invalid album reference"),
+                    LanguageManager.get("db.album.remove.title", "Delete Album"));
+            return;
+        }
+        if (db.getAlbums().contains(target)) {
+            db.removeAlbum(target);
+            db.save();
+            refreshAlbums();
+            infoFmt(target.getName(), LanguageManager.get("db.album.remove.done", "Album deleted"));
         }
     }
 
@@ -5715,8 +5906,133 @@ public class BrowserController extends JFrame {
         } else {
             // HOROS-20240407準拠: BrowserController.m 7535行目以降
             // STUDY - Hanging Protocols - Windows State
-            // 現在は基本的な実装のみ
-            viewerDICOMInt(false, java.util.Arrays.asList(item), null);
+            // 2026-11-03: Hanging Protocol 適用
+            openStudyWithHangingProtocol(item);
+        }
+    }
+
+    /**
+     * Hanging Protocol を適用して Study を開く
+     * HOROS-20240407準拠: BrowserController.m 7096-7492行目 databaseOpenStudy:withProtocol:
+     *
+     * 処理:
+     * <ol>
+     *   <li>modality + studyName に応じてプロトコル行を解決（{@link HangingProtocolManager#resolve}）</li>
+     *   <li>Comparative（過去の検査）を検索（{@link HangingProtocolManager#findComparativeStudies}）</li>
+     *   <li>series を protocol の windows cells 数に割り当て
+     *       （{@link HangingProtocolManager#assignSeriesToWindows}）</li>
+     *   <li>Series を開く（openViewerForSeries 経由で 1 series 1 viewer）</li>
+     *   <li>全 viewer に Sync / Propagate / WL/WW を適用</li>
+     *   <li>指定された rows × cols でタイルリング（{@link ViewerController#tileWindows(int, int)}）</li>
+     * </ol>
+     */
+    private void openStudyWithHangingProtocol(Object studyItem) {
+        if (studyItem == null) {
+            return;
+        }
+        DicomStudy study = null;
+        if (studyItem instanceof DicomStudy) {
+            study = (DicomStudy) studyItem;
+        }
+        if (study == null) {
+            // フォールバック: 従来の viewerDICOMInt 経路
+            viewerDICOMInt(false, java.util.Arrays.asList(studyItem), null);
+            return;
+        }
+
+        HangingProtocolManager.Protocol protocol = HangingProtocolManager.INSTANCE
+                .resolve(study.getModality(), study.getStudyName());
+
+        // Comparative（過去の検査）検索 — hanging.previousSameModality / previousSameDescription で制御
+        boolean sameModality = com.oculus.jj.config.AppPreferences.getBool("hanging.previousSameModality", false);
+        boolean sameDescription = com.oculus.jj.config.AppPreferences
+                .getBool("hanging.previousSameDescription", false);
+        int previousDisplayMode = com.oculus.jj.config.AppPreferences.getInt("hanging.previousDisplayMode", 0);
+        // previousDisplayMode: 0=Display last study, if possible; 1=most recent; 2=Do not display
+        List<DicomStudy> comparatives = new ArrayList<>();
+        if (previousDisplayMode != 2) {
+            comparatives = HangingProtocolManager.findComparativeStudies(study,
+                    study.getModality(), study.getStudyName(), sameModality, sameDescription, 1);
+        }
+
+        // series を protocol の windows cells 数に割り当て
+        boolean repeatSeries = com.oculus.jj.config.AppPreferences.getBool("hanging.repeatSeries", false);
+        int previousSeriesMode = com.oculus.jj.config.AppPreferences.getInt("hanging.previousSeriesMode", 0);
+        // previousSeriesMode: 0=Display 1 series per previous study, 1=Display all series per previous study
+        List<DicomSeries> seriesList = HangingProtocolManager
+                .assignSeriesToWindows(study, protocol, comparatives, repeatSeries, previousSeriesMode);
+        if (seriesList.isEmpty()) {
+            // series がない（画像なし）場合は従来の経路にフォールバック
+            viewerDICOMInt(false, java.util.Arrays.asList(studyItem), null);
+            return;
+        }
+
+        // HOROS-20240407準拠: 7122-7134行目 - Sync / Propagate を DCMView 静的フラグへ反映
+        DCMView.syncro = protocol.sync ? DCMView.syncroLOC : DCMView.syncroOFF;
+        DCMView.propagateSettings = protocol.propagate;
+
+        // HOROS-20240407準拠: 7454行目 - viewerDICOMInt:NO dcmFile:seriesArray viewer:nil tileWindows:YES
+        // OculusJJ では series を1つずつ開き、最後にタイルリング + WL/WW を一括適用する。
+        // openViewerFromImages の finally で中間タイルリングが毎回実行されるが、
+        // 最終的な tileWindows(rows, cols) が上書きするため問題ない。
+        for (DicomSeries series : seriesList) {
+            try {
+                openViewerForSeries(series);
+            } catch (Exception ex) {
+                System.err.println("[HangingProtocol] open series failed: " + ex.getMessage());
+            }
+        }
+
+        // HOROS-20240407準拠: 7454-7486行目 - 全 viewer に対して WL/WW を適用
+        applyHangingProtocolWLWW(protocol.wlwwPreset);
+
+        // HOROS-20240407準拠: ImageTiling (ウィンドウ内マルチスライスリング)
+        // protocol.imageRows × protocol.imageCols で各 viewer 内に画像をタイル配置
+        final int imageRows = protocol.imageRows;
+        final int imageCols = protocol.imageCols;
+        java.util.List<ViewerController> displayedViewers = ViewerController.getDisplayed2DViewers();
+        for (ViewerController vc : displayedViewers) {
+            DCMView view = vc.getImageView();
+            if (view != null) {
+                view.imageRows = imageRows;
+                view.imageCols = imageCols;
+                // 複数シリーズ・画像がある場合のみ ImageTiling を有効化
+                view.imageTilingEnabled = (imageRows * imageCols > 1) && view.getDcmPixList() != null
+                        && view.getDcmPixList().size() > 1;
+            }
+        }
+
+        // HOROS-20240407準拠: 7488-7492行目 - 指定グリッドで統一タイルリング
+        final int rows = protocol.rows;
+        final int cols = protocol.cols;
+        javax.swing.SwingUtilities.invokeLater(() -> {
+            ViewerController.tileWindows(rows, cols);
+            for (ViewerController vc : ViewerController.getDisplayed2DViewers()) {
+                if (vc.getImageView() != null) {
+                    vc.getImageView().repaint();
+                }
+            }
+        });
+    }
+
+    /**
+     * Hanging Protocol の WL/WW プリセットを開いた全 viewer に適用する。
+     * "Default WL & WW" は既存の DicomPix の既定値を維持（何もしない）。
+     */
+    private void applyHangingProtocolWLWW(String presetName) {
+        String preset = presetName == null ? "" : presetName.trim();
+        if (preset.isEmpty() || preset.toLowerCase(java.util.Locale.ROOT).contains("default")) {
+            return;
+        }
+        for (ViewerController vc : ViewerController.getDisplayed2DViewers()) {
+            DCMView view = vc.getImageView();
+            if (view != null) {
+                try {
+                    view.applyWLPreset(preset);
+                } catch (Exception ex) {
+                    System.err.println("[HangingProtocol] applyWLPreset failed: " + ex.getMessage());
+                }
+            }
         }
     }
 
@@ -5727,6 +6043,17 @@ public class BrowserController extends JFrame {
      * :series :nil :YES keyImagesOnly: displayOnlyKeyImages];
      */
     public void openViewerForSeries(DicomSeries series) {
+        openViewerForSeries(series, false);
+    }
+
+    /**
+     * Hanging Protocol 等多 series 一括開窓の抑制フラグ付き版。
+     *
+     * @param series        対象 series
+     * @param suppressTiling true なら開窓直後の自動タイルリングをスキップする
+     *                       (呼び出し側が最後に protocol の grid で統一タイルリングするため)
+     */
+    public void openViewerForSeries(DicomSeries series, boolean suppressTiling) {
         if (series == null) {
             return;
         }
@@ -5757,8 +6084,13 @@ public class BrowserController extends JFrame {
         toOpenArray.add(loadList);
 
         openViewerFromImages(toOpenArray, false, null, false);
+        autoFuseVisiblePETCT();
 
         // HOROS-20240407準拠: AUTOTILING処理
+        // Hanging Protocol による複数 series 一括開窓時は抑制 (呼び出し側が最後に統一タイルリングするため)
+        if (suppressTiling) {
+            return;
+        }
         java.util.prefs.Preferences prefs = java.util.prefs.Preferences.userNodeForPackage(ViewerController.class);
         boolean autoTiling = prefs.getBoolean("AUTOTILING", true);
         if (autoTiling) {
@@ -5766,6 +6098,186 @@ public class BrowserController extends JFrame {
                 ViewerController.tileWindows();
             });
         }
+    }
+
+    // ========== P-G: 4D シリーズ（Movie / Reparse / Select All 4D） ==========
+    // HOROS-20240407準拠: BrowserController.m 12576/12581/13530行目
+
+    /**
+     * シリーズが4D（アニメーション可能な複数3D体積）かどうかを判定
+     * HOROS-20240407準拠: - (BOOL) isDataVolumicIn4D:checkEverythingLoaded: (7271行目)
+     * <p>
+     * HOROSの判定の中核（簡略化版）:
+     * <ol>
+     * <li>同一width/heightのフレームが4枚以上連続する → 4D 3D体積</li>
+     * <li>複数体積がseries内にある → 4Dシシリーズ</li>
+     * </ol>
+     * 実装: 連続width/height groupを収集し、最大 group size が 4 以上でtrue.
+     */
+    public boolean isSeries4D(com.oculus.jj.model.DicomSeries series) {
+        if (series == null) return false;
+        try {
+            List<com.oculus.jj.model.DicomImage> imgs = series.sortedImages();
+            if (imgs == null || imgs.size() < 4) return false;
+            int bestRun = 0, run = 1;
+            int prevW = -1, prevH = -1;
+            for (int i = 0; i < imgs.size(); i++) {
+                com.oculus.jj.model.DicomImage img = imgs.get(i);
+                Integer wi = img.getWidth();
+                Integer hi = img.getHeight();
+                int w = (wi != null) ? wi : -1;
+                int h = (hi != null) ? hi : -1;
+                if (i > 0 && w == prevW && h == prevH) {
+                    run++;
+                } else {
+                    run = 1;
+                }
+                if (run > bestRun) bestRun = run;
+                prevW = w; prevH = h;
+            }
+            return bestRun >= 4;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 選択されたイメージを4Dアニメーションとしてビューワーで開く
+     * HOROS-20240407準拠: - (void) MovieViewerDICOM: (id) sender (13530行目)
+     * [self viewerDICOMInt:YES dcmFile: selectedItems viewer:nil]
+     */
+    public void movieViewerDICOM(Object sender) {
+        List<Object> selected = databaseSelection();
+        if (selected.isEmpty()) {
+            infoFmt(LanguageManager.get("4d.open.none", "No series selected."),
+                    LanguageManager.get("4d.open.title", "Open in 4D"));
+            return;
+        }
+        try {
+            dontUpdatePreviewPane = true;
+            viewerDICOMInt(true, selected, null);
+            dontUpdatePreviewPane = false;
+        } catch (Exception ex) {
+            ex.printStackTrace();
+        }
+    }
+
+    /**
+     * 4Dシリーズとして再解析（連続同じwidth/heightの複数3D体積を4Dシリーズとして扱う）
+     * HOROS-20240407準拠: - (IBAction) reparseIn4D: (id) sender (12576行目)
+     * HOROSでは [NSApp stopModalWithCode: 11] を返し、open dialogが4D解析モードで続行される。
+     * Java版: 選択行を4Dとして開く（movieViewerDICOMに委譲）。
+     */
+    public void reparseIn4D(Object sender) {
+        List<Object> selected = databaseSelection();
+        if (selected.isEmpty()) {
+            infoFmt(LanguageManager.get("4d.reparse.none", "No series selected."),
+                    LanguageManager.get("4d.reparse.title", "Reparse in 4D"));
+            return;
+        }
+        // HOROSの挙動: 選択中の行を4Dシリーズとして再解析して開く
+        // OculusJJでは、同じwidth/heightの連続グループを検出し、movieViewerDICOMで開く
+        boolean any4D = false;
+        for (Object o : selected) {
+            if (o instanceof com.oculus.jj.model.DicomSeries) {
+                if (isSeries4D((com.oculus.jj.model.DicomSeries) o)) {
+                    any4D = true;
+                    break;
+                }
+            }
+        }
+        if (any4D) {
+            movieViewerDICOM(sender);
+        } else {
+            infoFmt(LanguageManager.get("4d.reparse.not_4d",
+                    "The selected series does not look like a 4D series (needs 4+ consecutive frames with identical width/height)."),
+                    LanguageManager.get("4d.reparse.title", "Reparse in 4D"));
+        }
+    }
+
+    /**
+     * 全4Dシリーズを選択する
+     * HOROS-20240407準拠: - (IBAction) selectAll4DSeries: (id) sender (12581行目)
+     * HOROSでは [subOpenMatrix4D isEnabled] 時 [NSApp stopModalWithCode: 7]
+     * Java版: アウトライン内で 4D 判定が成立するシリーズ行をすべて選択
+     */
+    public void selectAll4DSeries(Object sender) {
+        if (databaseOutline == null) {
+            infoFmt(LanguageManager.get("4d.select.none", "No outline view to select from."),
+                    LanguageManager.get("4d.select.title", "Select all 4D Series"));
+            return;
+        }
+        List<Integer> targetRows = new ArrayList<>();
+        int rowCount = databaseOutline.getRowCount();
+        for (int i = 0; i < rowCount; i++) {
+            try {
+                javax.swing.tree.TreePath path = databaseOutline.getPathForRow(i);
+                if (path == null) continue;
+                Object last = path.getLastPathComponent();
+                if (last instanceof com.oculus.jj.model.DicomSeries) {
+                    if (isSeries4D((com.oculus.jj.model.DicomSeries) last)) {
+                        targetRows.add(i);
+                    }
+                }
+            } catch (Exception e) { /* continue */ }
+        }
+        if (targetRows.isEmpty()) {
+            infoFmt(LanguageManager.get("4d.select.none_found",
+                    "No 4D series found in the current outline."),
+                    LanguageManager.get("4d.select.title", "Select all 4D Series"));
+            return;
+        }
+        // 複数行選択を有効にして、該当行すべてを選択
+        javax.swing.ListSelectionModel selModel = databaseOutline.getSelectionModel();
+        try {
+            selModel.setSelectionMode(javax.swing.ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
+            selModel.clearSelection();
+            for (Integer r : targetRows) {
+                selModel.addSelectionInterval(r, r);
+            }
+        } catch (Exception ex) {
+            ex.printStackTrace();
+        } finally {
+            // 元の選択モードに戻す
+            selModel.setSelectionMode(javax.swing.ListSelectionModel.SINGLE_SELECTION);
+        }
+        String doneMsg = LanguageManager.get("4d.select.done", "Selected %d 4D series.");
+        doneMsg = doneMsg.replace("%d", String.valueOf(targetRows.size()));
+        infoFmt(doneMsg, LanguageManager.get("4d.select.title", "Select all 4D Series"));
+    }
+
+    /**
+     * databaseOutline に4Dメニュー項目を追加（Open in 4D / Reparse in 4D / Select all 4D Series）
+     * HOROS-20240407準拠: initContextualMenus (10850行目) の "Open Images in 4D" / "Open Reparsed series"
+     */
+    public void add4DMenuToOutline() {
+        if (databaseOutline == null) return;
+        javax.swing.JPopupMenu popup = databaseOutline.getComponentPopupMenu();
+        if (popup == null) {
+            popup = new javax.swing.JPopupMenu();
+            databaseOutline.setComponentPopupMenu(popup);
+        } else if (popup.getComponentCount() > 0) {
+            // 既に追加済みならスキップ（キーで確認）
+            for (int i = 0; i < popup.getComponentCount(); i++) {
+                if (popup.getComponent(i) instanceof javax.swing.JMenuItem
+                        && "menu_4d_open".equals(((javax.swing.JMenuItem) popup.getComponent(i)).getClientProperty("key"))) {
+                    return;
+                }
+            }
+        }
+        javax.swing.JMenuItem open4D = new javax.swing.JMenuItem(LanguageManager.get("menu_4d_open", "Open in 4D"));
+        open4D.putClientProperty("key", "menu_4d_open");
+        open4D.addActionListener(e -> movieViewerDICOM(null));
+        javax.swing.JMenuItem reparse4D = new javax.swing.JMenuItem(LanguageManager.get("menu_4d_reparse", "Reparse in 4D..."));
+        reparse4D.putClientProperty("key", "menu_4d_reparse");
+        reparse4D.addActionListener(e -> reparseIn4D(null));
+        javax.swing.JMenuItem selectAll4D = new javax.swing.JMenuItem(LanguageManager.get("menu_4d_select_all", "Select all 4D Series"));
+        selectAll4D.putClientProperty("key", "menu_4d_select_all");
+        selectAll4D.addActionListener(e -> selectAll4DSeries(null));
+        popup.addSeparator();
+        popup.add(open4D);
+        popup.add(reparse4D);
+        popup.add(selectAll4D);
     }
 
     /**
@@ -6008,6 +6520,52 @@ public class BrowserController extends JFrame {
         for (List<Object> loadList : toOpenArray) {
             openViewerFromImages(java.util.Arrays.asList(loadList), movieViewer, viewer, false);
         }
+        autoFuseVisiblePETCT();
+    }
+
+    private void autoFuseVisiblePETCT() {
+        if (!com.oculus.jj.config.AppPreferences.getBool("pet.autoFuse", true)) return;
+        if (!javax.swing.SwingUtilities.isEventDispatchThread()) {
+            javax.swing.SwingUtilities.invokeLater(this::autoFuseVisiblePETCT);
+            return;
+        }
+
+        List<ViewerController> viewers = new ArrayList<>(ViewerController.getDisplayed2DViewers());
+        java.util.List<DicomPix[]> pairs = new java.util.ArrayList<>();
+        for (ViewerController controller : viewers) {
+            DCMView view = controller.getImageView();
+            if (view == null) continue;
+            List<DicomPix> pixels = view.getDcmPixList();
+            if (pixels == null) continue;
+            for (DicomPix ct : pixels) {
+                if (ct == null || !isCTModality(ct.getModality()) || ct.hasFusion()) continue;
+                DicomPix pet = findPetOrSpectFor(ct, viewers);
+                if (pet != null) pairs.add(new DicomPix[]{ct, pet});
+            }
+        }
+        if (pairs.isEmpty()) return;
+
+        com.oculus.jj.model.FusionImageProcessor.FusionMode mode =
+                com.oculus.jj.config.AppPreferences.getFusionMode();
+        double weight = com.oculus.jj.config.AppPreferences.getFusionWeight();
+        new javax.swing.SwingWorker<Void, Void>() {
+            @Override protected Void doInBackground() {
+                for (DicomPix[] pair : pairs) {
+                    DicomPix ct = pair[0];
+                    DicomPix pet = pair[1];
+                    if (ct.getBufferedImage() == null || pet.getBufferedImage() == null) continue;
+                    ct.setFusionOverlay(pet, weight, mode);
+                }
+                return null;
+            }
+
+            @Override protected void done() {
+                for (ViewerController controller : viewers) {
+                    DCMView view = controller.getImageView();
+                    if (view != null) view.repaint();
+                }
+            }
+        }.execute();
     }
 
     /**
@@ -6487,10 +7045,16 @@ public class BrowserController extends JFrame {
         ThreadsManager.defaultManager().addThreadAndStart(currentThread);
 
         try {
-            // HOROS-20240407準拠: DicomDatabase* idatabase = [self.database
-            // independentDatabase];
-            // ここで時間のかかる計算を行う（現在はプレースホルダー）
-            Thread.sleep(100); // 少し待機してスレッド感を出す
+            if (database != null) {
+                List<com.oculus.jj.model.DicomStudy> allStudies = database.getAllStudies();
+                allStudiesAlbumCount = allStudies.size();
+                for (com.oculus.jj.model.DicomAlbum album : database.getAlbums()) {
+                    int count = Boolean.TRUE.equals(album.isSmartAlbum())
+                            ? album.evaluate(allStudies).size()
+                            : album.getStudies().size();
+                    album.setNumberOfStudies(count);
+                }
+            }
 
         } catch (Exception e) {
             // エラーは無視
@@ -6526,7 +7090,7 @@ public class BrowserController extends JFrame {
         // arrayByAddingObjectsFromArray:[self albumsInDatabase]]
         com.oculus.jj.model.DicomAlbum databaseAlbum = new com.oculus.jj.model.DicomAlbum("Database");
         databaseAlbum.setSmartAlbum(false);
-        // Databaseアルバムは全スタディを含む（numberOfStudiesは後で計算）
+        databaseAlbum.setNumberOfStudies(allStudiesAlbumCount);
         result.add(databaseAlbum);
 
         // HOROS-20240407準拠: その後にデータベースのアルバムを追加
@@ -6647,7 +7211,7 @@ public class BrowserController extends JFrame {
         javax.swing.JMenuItem showDatabaseItem = new javax.swing.JMenuItem(LanguageManager.get("menu_file_show_db", "Show Database Window"));
         showDatabaseItem.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_D, 0));
         showDatabaseItem.addActionListener(e -> {
-            toggleDatabaseOutlineVisibility();
+            handleShowDatabaseWindow(e);
         });
         fileMenu.add(showDatabaseItem);
 
@@ -6705,13 +7269,26 @@ public class BrowserController extends JFrame {
         addSmartAlbumItem.addActionListener(e -> addSmartAlbum(null));
         albumsMenu.add(addSmartAlbumItem);
 
+        javax.swing.JMenuItem addSelectedStudiesItem = new javax.swing.JMenuItem(
+            LanguageManager.get("menu_file_add_selected_to_album", "Add selected studies to album..."));
+        addSelectedStudiesItem.addActionListener(e -> addSelectedStudiesToAlbum(null));
+        albumsMenu.add(addSelectedStudiesItem);
+
         // Delete selected album
         // HOROS-20240407準拠: MainMenu.xib 121行目
         javax.swing.JMenuItem deleteAlbumItem = new javax.swing.JMenuItem(LanguageManager.get("menu_file_delete_album", "Delete selected album"));
         deleteAlbumItem.addActionListener(e -> {
             int selectedRow = albumTable.getSelectedRow();
-            if (selectedRow >= 0) {
-                // deleteAlbum処理
+            List<com.oculus.jj.model.DicomAlbum> albums = getAlbumArray();
+            if (selectedRow >= 0 && selectedRow < albums.size()) {
+                com.oculus.jj.model.DicomAlbum selectedAlbum = albums.get(selectedRow);
+                if (selectedAlbum == null || "Database".equals(selectedAlbum.getName())) return;
+                int answer = JOptionPane.showConfirmDialog(BrowserController.this,
+                        String.format(LanguageManager.get("db.album.remove.confirm",
+                                "Delete album '%s'?"), selectedAlbum.getName()),
+                        LanguageManager.get("db.album.remove.title", "Delete Album"),
+                        JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                if (answer == JOptionPane.YES_OPTION) removeAlbum(selectedAlbum);
             }
         });
         albumsMenu.add(deleteAlbumItem);
@@ -6733,10 +7310,10 @@ public class BrowserController extends JFrame {
         albumsMenu.addSeparator();
 
         // Create default albums...
-        // HOROS-20240407準拠: MainMenu.xib 141行目
+        // HOROS-20240407準拠: MainMenu.xib 141行目 / BrowserController.m:1379 defaultAlbums:
+        // [self.database addDefaultAlbums] → albumsInDatabase → refreshAlbums
         javax.swing.JMenuItem defaultAlbumsItem = new javax.swing.JMenuItem(LanguageManager.get("menu_file_default_albums", "Create default albums..."));
-        defaultAlbumsItem.addActionListener(e -> {
-        });
+        defaultAlbumsItem.addActionListener(e -> createDefaultAlbums());
         albumsMenu.add(defaultAlbumsItem);
 
         fileMenu.add(albumsMenu);
@@ -6753,6 +7330,11 @@ public class BrowserController extends JFrame {
         openReportItem.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_O, 0));
         openReportItem.addActionListener(e -> generateReport(null));
         reportMenu.add(openReportItem);
+
+        javax.swing.JMenuItem aiDraftItem = new javax.swing.JMenuItem(
+            LanguageManager.get("menu_report_ai_draft", "Draft report with AI..."));
+        aiDraftItem.addActionListener(e -> new AIReportDraftDialog(this).setVisible(true));
+        reportMenu.add(aiDraftItem);
 
         // Delete report
         // HOROS-20240407準拠: MainMenu.xib 161行目
@@ -6968,11 +7550,10 @@ public class BrowserController extends JFrame {
         fileMenu.add(rebuildDatabaseItem);
 
         // Rebuild SQL Index File...
-        // HOROS-20240407準拠: MainMenu.xib 347行目
+        // HOROS-20240407準拠: MainMenu.xib 347行目 / BrowserController.m:2530 rebuildSQLFile:
         javax.swing.JMenuItem rebuildSQLItem = new javax.swing.JMenuItem(
                 MenuResourceLoader.getString("file_rebuild_sql"));
-        rebuildSQLItem.addActionListener(e -> {
-        });
+        rebuildSQLItem.addActionListener(e -> rebuildSQLIndexFile());
         fileMenu.add(rebuildSQLItem);
 
         // Rebuild Selected Thumbnails
@@ -6989,7 +7570,7 @@ public class BrowserController extends JFrame {
         javax.swing.JMenuItem closeWindowItem = new javax.swing.JMenuItem(
                 MenuResourceLoader.getString("file_close_window"));
         closeWindowItem.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_W, 0));
-        closeWindowItem.addActionListener(e -> dispose());
+        closeWindowItem.addActionListener(e -> closeMenuOwnerWindow(e));
         fileMenu.add(closeWindowItem);
 
         fileMenu.addSeparator();
@@ -7000,8 +7581,7 @@ public class BrowserController extends JFrame {
                 MenuResourceLoader.getString("menu_file_page_setup"));
         pageSetupItem.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_P,
                 java.awt.event.InputEvent.SHIFT_DOWN_MASK));
-        pageSetupItem.addActionListener(e -> {
-        });
+        pageSetupItem.addActionListener(e -> showPageSetup());
         fileMenu.add(pageSetupItem);
 
         // Print...
@@ -7066,8 +7646,9 @@ public class BrowserController extends JFrame {
         javax.swing.JMenuItem autoQueryItem = new javax.swing.JMenuItem(
                 MenuResourceLoader.getString("menu_network_auto_query"));
         autoQueryItem.addActionListener(e -> {
-            JOptionPane.showMessageDialog(BrowserController.this, LanguageManager.get("net_autoquery_pending", "Auto-query scheduling pending"), LanguageManager.get("net_title", "Network"),
-                    JOptionPane.INFORMATION_MESSAGE);
+            QueryController query = QueryController.getInstance();
+            query.refreshNodes();
+            query.configureAutoQuery(BrowserController.this);
         });
         networkMenu.add(autoQueryItem);
 
@@ -7076,10 +7657,7 @@ public class BrowserController extends JFrame {
         javax.swing.JMenuItem autoQueryRefreshItem = new javax.swing.JMenuItem(
                 MenuResourceLoader.getString("menu_network_auto_query_refresh"));
         autoQueryRefreshItem.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_A, 0));
-        autoQueryRefreshItem.addActionListener(e -> {
-            JOptionPane.showMessageDialog(BrowserController.this, LanguageManager.get("net_autoquery_pending", "Auto-Query scheduling pending"), LanguageManager.get("net_title", "Network"),
-                    JOptionPane.INFORMATION_MESSAGE);
-        });
+        autoQueryRefreshItem.addActionListener(e -> QueryController.getInstance().refreshResults(BrowserController.this));
         networkMenu.add(autoQueryRefreshItem);
 
         networkMenu.addSeparator();
@@ -7108,8 +7686,15 @@ public class BrowserController extends JFrame {
         abortStoreSCUItem.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_A,
                 java.awt.event.InputEvent.ALT_DOWN_MASK));
         abortStoreSCUItem.addActionListener(e -> {
-            JOptionPane.showMessageDialog(BrowserController.this, LanguageManager.get("net_abort_pending", "Abort incoming DICOM processes pending"), LanguageManager.get("net_title", "Network"),
-                    JOptionPane.INFORMATION_MESSAGE);
+            int answer = JOptionPane.showConfirmDialog(BrowserController.this,
+                LanguageManager.get("pacs.abort.confirm",
+                    "Abort active incoming DICOM transfers? These transfers cannot be resumed."),
+                LanguageManager.get("net_title", "Network"), JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE);
+            if (answer != JOptionPane.YES_OPTION) return;
+            int aborted = com.oculus.jj.model.DicomService.getInstance().abortIncomingAssociations();
+            infoFmt(String.format(LanguageManager.get("pacs.abort.done", "Aborted %d incoming association(s)."), aborted),
+                LanguageManager.get("net_title", "Network"));
         });
         networkMenu.add(abortStoreSCUItem);
 
@@ -7193,6 +7778,8 @@ public class BrowserController extends JFrame {
             }
         });
 
+        editMenu.add(undoItem);
+        editMenu.add(redoItem);
         editMenu.addSeparator();
 
         // Cut
@@ -7230,6 +7817,8 @@ public class BrowserController extends JFrame {
             }
         });
 
+        editMenu.add(selectAllItem);
+
         menuBar.add(editMenu);
 
         // ========== Formatメニュー ==========
@@ -7251,7 +7840,7 @@ public class BrowserController extends JFrame {
         javax.swing.JMenuItem fullscreenItem = new javax.swing.JMenuItem(LanguageManager.get("fmt_fullscreen", "Fullscreen"));
         fullscreenItem.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_F, 0));
         fullscreenItem.addActionListener(e -> {
-            JFrame mainFrame = BrowserController.this;
+            JFrame mainFrame = resolveMenuOwnerFrame(e);
             if (mainFrame.getExtendedState() == JFrame.MAXIMIZED_BOTH) {
                 mainFrame.setExtendedState(JFrame.NORMAL);
             } else {
@@ -7471,7 +8060,7 @@ public class BrowserController extends JFrame {
         // Apply CLUT
         // HOROS-20240407準拠: - (IBAction) applyCLUT (2D Viewer)
         javax.swing.JMenu clutMenu = new javax.swing.JMenu(
-                MenuResourceLoader.getString("menu_viewer_2d_apply_clut"));
+            LanguageManager.get("menu_2d_color_lut", "Color Look Up Table"));
         for (String preset : DicomPix.CLUT_PRESETS) {
             final String name = preset;
             javax.swing.JMenuItem it = new javax.swing.JMenuItem(name);
@@ -7488,7 +8077,7 @@ public class BrowserController extends JFrame {
         // Apply Opacity
         // HOROS-20240407準拠: - (IBAction) applyOpacity (2D Viewer)
         javax.swing.JMenu opacityMenu = new javax.swing.JMenu(
-                MenuResourceLoader.getString("menu_viewer_2d_apply_opacity"));
+            LanguageManager.get("menu_2d_opacity", "Opacity"));
         int[] opacityPercents = { 100, 75, 50, 25 };
         for (int p : opacityPercents) {
             final int pp = p;
@@ -7719,6 +8308,98 @@ public class BrowserController extends JFrame {
 
         viewer2DMenu.addSeparator();
 
+        // ========== Subtractionメニュー ==========
+        // HOROS-20240407準拠: MainMenu.xib 951行目 (Subtraction サブメニュー全体)
+        // subCtrlOnOff / subCtrlNewMask / subSharpen / subCtrlOffset(8方向) /
+        // subCtrlSliders(Contrast・Brightness) / subSumSlider
+        javax.swing.JMenu subtractionMenu = new javax.swing.JMenu(LanguageManager.get("menu_subtraction", "Subtraction"));
+
+        // Subtract (toggle)
+        subCtrlOnOffItem = new javax.swing.JCheckBoxMenuItem(LanguageManager.get("menu_subtraction_subtract", "Subtract"));
+        subCtrlOnOffItem.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_SLASH,
+                java.awt.event.InputEvent.CTRL_DOWN_MASK));
+        subCtrlOnOffItem.addActionListener(e -> subCtrlOnOff(0));
+        subtractionMenu.add(subCtrlOnOffItem);
+
+        // New Mask
+        javax.swing.JMenuItem newMaskItem = new javax.swing.JMenuItem(LanguageManager.get("menu_subtraction_new_mask", "New Mask"));
+        newMaskItem.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_ASTERISK,
+                java.awt.event.InputEvent.CTRL_DOWN_MASK));
+        newMaskItem.addActionListener(e -> subCtrlNewMask(null));
+        subtractionMenu.add(newMaskItem);
+
+        // Sharpen (toggle)
+        subSharpenItem = new javax.swing.JCheckBoxMenuItem(LanguageManager.get("menu_subtraction_sharpen", "Sharpen"));
+        subSharpenItem.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_0,
+                java.awt.event.InputEvent.CTRL_DOWN_MASK));
+        subSharpenItem.addActionListener(e -> subSharpen(30));
+        subtractionMenu.add(subSharpenItem);
+
+        subtractionMenu.addSeparator();
+
+        // Pixel Shift 8方向 (HOROS: subCtrlOffset: tag 1..9)
+        String[] shiftLabels = {
+                LanguageManager.get("menu_subtraction_shift_ne", "Pixel Shift NE"),
+                LanguageManager.get("menu_subtraction_shift_n", "Pixel Shift N"),
+                LanguageManager.get("menu_subtraction_shift_nw", "Pixel Shift NW"),
+                LanguageManager.get("menu_subtraction_shift_w", "Pixel Shift W"),
+                LanguageManager.get("menu_subtraction_shift_none", "No Pixel Shift"),
+                LanguageManager.get("menu_subtraction_shift_e", "Pixel Shift E"),
+                LanguageManager.get("menu_subtraction_shift_sw", "Pixel Shift SW"),
+                LanguageManager.get("menu_subtraction_shift_s", "Pixel Shift S"),
+                LanguageManager.get("menu_subtraction_shift_se", "Pixel Shift SE"),
+        };
+        int[] shiftTags = { 7, 8, 9, 4, 5, 6, 1, 2, 3 };
+        String[] shiftKeys = { "9", "8", "7", "4", "5", "6", "1", "2", "3" };
+        for (int i = 0; i < shiftLabels.length; i++) {
+            javax.swing.JMenuItem si = new javax.swing.JMenuItem(shiftLabels[i]);
+            si.setAccelerator(javax.swing.KeyStroke.getKeyStroke(shiftKeys[i].charAt(0),
+                    java.awt.event.InputEvent.CTRL_DOWN_MASK));
+            final int tag = shiftTags[i]; si.addActionListener(e -> subCtrlOffset(tag));
+            subtractionMenu.add(si);
+        }
+
+        subtractionMenu.addSeparator();
+
+        // Contrast / Brightness (HOROS: subCtrlSliders: tag 34-39)
+        String[] sliderLabels = {
+                LanguageManager.get("menu_subtraction_contrast_down", "Contrast Down"),
+                LanguageManager.get("menu_subtraction_contrast_default", "Contrast Default"),
+                LanguageManager.get("menu_subtraction_contrast_up", "Contrast Up"),
+                LanguageManager.get("menu_subtraction_brightness_down", "Brightness Down"),
+                LanguageManager.get("menu_subtraction_brightness_default", "Brightness Default"),
+                LanguageManager.get("menu_subtraction_brightness_up", "Brightness Up"),
+        };
+        int[] sliderTags = { 37, 38, 39, 34, 35, 36 };
+        String[] sliderKeys = { "7", "8", "9", "4", "5", "6" };
+        for (int i = 0; i < sliderLabels.length; i++) {
+            javax.swing.JMenuItem si = new javax.swing.JMenuItem(sliderLabels[i]);
+            si.setAccelerator(javax.swing.KeyStroke.getKeyStroke(sliderKeys[i].charAt(0),
+                    java.awt.event.InputEvent.CTRL_DOWN_MASK | java.awt.event.InputEvent.META_DOWN_MASK));
+            final int tag = sliderTags[i]; si.addActionListener(e -> subCtrlSliders(tag));
+            subtractionMenu.add(si);
+        }
+
+        // Sum (HOROS: subSumSlider: tag 31-33)
+        String[] sumLabels = {
+                LanguageManager.get("menu_subtraction_sum_less", "Sum Less"),
+                LanguageManager.get("menu_subtraction_sum_none", "No Sum"),
+                LanguageManager.get("menu_subtraction_sum_more", "Sum More"),
+        };
+        int[] sumTags = { 31, 32, 33 };
+        String[] sumKeys = { "1", "2", "3" };
+        for (int i = 0; i < sumLabels.length; i++) {
+            javax.swing.JMenuItem si = new javax.swing.JMenuItem(sumLabels[i]);
+            si.setAccelerator(javax.swing.KeyStroke.getKeyStroke(sumKeys[i].charAt(0),
+                    java.awt.event.InputEvent.CTRL_DOWN_MASK | java.awt.event.InputEvent.META_DOWN_MASK));
+            final int tag = sumTags[i]; si.addActionListener(e -> subSumSlider(tag));
+            subtractionMenu.add(si);
+        }
+
+        viewer2DMenu.add(subtractionMenu);
+
+        viewer2DMenu.addSeparator();
+
         // Propagate Settings Between Series
         // HOROS-20240407準拠: MainMenu.xib 821行目
         javax.swing.JCheckBoxMenuItem propagateSettingsItem = new javax.swing.JCheckBoxMenuItem(
@@ -7890,6 +8571,125 @@ public class BrowserController extends JFrame {
         findPrevKeyItem.addActionListener(e -> findNextPreviousKeyImage(-1));
         viewer2DMenu.add(findPrevKeyItem);
 
+        javax.swing.JCheckBoxMenuItem seriesListItem = new javax.swing.JCheckBoxMenuItem(
+            LanguageManager.get("menu_2d_series_list", "Series List"),
+            java.util.prefs.Preferences.userNodeForPackage(ThumbnailsListPanel.class)
+                .getBoolean("SeriesListVisible", true));
+        seriesListItem.addActionListener(e -> {
+            List<ViewerController> viewers = ViewerController.getDisplayedViewers();
+            if (!viewers.isEmpty()) viewers.get(viewers.size() - 1).setSeriesListVisible(seriesListItem.isSelected());
+        });
+
+        javax.swing.JMenu annotationsMenu = new javax.swing.JMenu(
+            LanguageManager.get("menu_2d_annotations", "Annotations"));
+        javax.swing.JMenuItem openAnnotationsItem = new javax.swing.JMenuItem(
+            LanguageManager.get("menu_2d_annotations_open", "Open ROI Annotations Panel"));
+        openAnnotationsItem.addActionListener(e -> AnnotationsPanel.toggle(this, getActiveDCMViewForEdit()));
+        annotationsMenu.add(openAnnotationsItem);
+
+        javax.swing.JMenu windowWidthLevelMenu = new javax.swing.JMenu(
+            LanguageManager.get("menu_2d_window_width_level", "Window Width & Level"));
+        windowWidthLevelMenu.add(applyWindowProtocolItem);
+
+        // HOROS WLWW3 相当: Liver / Mediastinum WL/WW プリセット
+        javax.swing.JMenuItem liverPresetItem = new javax.swing.JMenuItem(
+            LanguageManager.get("menu_2d_wlww_liver", "Liver (WL: 40, WW: 150)"));
+        liverPresetItem.addActionListener(e -> {
+            DCMView view = getActiveDCMViewForEdit();
+            if (view != null && view.getCurDCM() != null) {
+                view.getCurDCM().setWindowLevelWidth(40, 150);
+                view.repaint();
+            }
+        });
+        windowWidthLevelMenu.add(liverPresetItem);
+
+        javax.swing.JMenuItem mediastinumPresetItem = new javax.swing.JMenuItem(
+            LanguageManager.get("menu_2d_wlww_mediastinum", "Mediastinum (WL: 40, WW: 350)"));
+        mediastinumPresetItem.addActionListener(e -> {
+            DCMView view = getActiveDCMViewForEdit();
+            if (view != null && view.getCurDCM() != null) {
+                view.getCurDCM().setWindowLevelWidth(40, 350);
+                view.repaint();
+            }
+        });
+        windowWidthLevelMenu.add(mediastinumPresetItem);
+
+        javax.swing.JMenuItem resetWLWWItem = new javax.swing.JMenuItem(
+            LanguageManager.get("menu_2d_reset_wlww", "Reset Window Width & Level"));
+        resetWLWWItem.addActionListener(e -> {
+            DCMView view = getActiveDCMViewForEdit();
+            if (view != null && view.getCurDCM() != null) {
+            view.getCurDCM().resetWLWW();
+            view.repaint();
+            }
+        });
+        windowWidthLevelMenu.add(resetWLWWItem);
+
+        javax.swing.JMenu clutBarMenu = new javax.swing.JMenu(
+            LanguageManager.get("menu_2d_clut_bar", "Color Look Up Table Bar"));
+        javax.swing.JMenuItem clutBarUnavailableItem = new javax.swing.JMenuItem(
+            LanguageManager.get("menu_2d_clut_bar_unavailable", "Color bar display is not available yet"));
+        clutBarUnavailableItem.setEnabled(false);
+        clutBarMenu.add(clutBarUnavailableItem);
+
+        javax.swing.JCheckBoxMenuItem zoomParallelItem = new javax.swing.JCheckBoxMenuItem(
+            LanguageManager.get("menu_2d_propagate_zoom_parallel",
+                "Propagate Zoom Level Only if Planes are Parallel"));
+        zoomParallelItem.setEnabled(false);
+
+        // HOROS 2D Viewer order from MainMenu.xib; keep port-specific tools after the reference items.
+        viewer2DMenu.removeAll();
+        viewer2DMenu.add(nextSeriesItem);
+        viewer2DMenu.add(previousSeriesItem);
+        viewer2DMenu.add(nextPatientItem);
+        viewer2DMenu.add(previousPatientItem);
+        viewer2DMenu.addSeparator();
+        viewer2DMenu.add(seriesListItem);
+        viewer2DMenu.addSeparator();
+        viewer2DMenu.add(convertBWRGBMenu);
+        viewer2DMenu.add(resetImageViewItem);
+        viewer2DMenu.add(revertSeriesItem);
+        viewer2DMenu.add(scaleMenu);
+        viewer2DMenu.add(sortByMenu);
+        viewer2DMenu.add(orientationMenu);
+        viewer2DMenu.add(calibrateItem);
+        viewer2DMenu.add(threeDPanelItem);
+        viewer2DMenu.add(navigatorItem);
+        viewer2DMenu.add(flipSeriesItem);
+        viewer2DMenu.add(useVOILUTItem);
+        viewer2DMenu.add(displayOverlaysItem);
+        viewer2DMenu.add(dicomMetaDataItem);
+        viewer2DMenu.add(convertSUVItem);
+        viewer2DMenu.add(fuseItem);
+        viewer2DMenu.add(flattenFusedItem);
+        viewer2DMenu.addSeparator();
+        viewer2DMenu.add(propagateSettingsItem);
+        viewer2DMenu.add(dontPropagateWLWWItem);
+        viewer2DMenu.add(propagateInSeriesItem);
+        viewer2DMenu.add(zoomParallelItem);
+        viewer2DMenu.add(syncSeriesMenu);
+        viewer2DMenu.add(syncDifferentItem);
+        viewer2DMenu.addSeparator();
+        viewer2DMenu.add(keyImageItem);
+        viewer2DMenu.add(markAllKeyItem);
+        viewer2DMenu.add(unmarkAllKeyItem);
+        viewer2DMenu.add(markROIsKeyItem);
+        viewer2DMenu.add(saveDICOMSCItem);
+        viewer2DMenu.add(findNextKeyItem);
+        viewer2DMenu.add(findPrevKeyItem);
+        viewer2DMenu.addSeparator();
+        viewer2DMenu.add(subtractionMenu);
+        viewer2DMenu.add(annotationsMenu);
+        viewer2DMenu.add(windowWidthLevelMenu);
+        viewer2DMenu.add(clutMenu);
+        viewer2DMenu.add(clutBarMenu);
+        viewer2DMenu.add(opacityMenu);
+        viewer2DMenu.add(convolutionMenu);
+        viewer2DMenu.addSeparator();
+        viewer2DMenu.add(resampleItem);
+        viewer2DMenu.add(item12Bit);
+        viewer2DMenu.add(workspaceMenu);
+
         // 注: 2D Viewerメニューには他にも多くの項目がありますが、主要な項目のみ実装しています
         // 残りの項目（Subtraction、Annotations、Window Width & Level、Color Look Up Table、Image
         // Tiling、Windows Tiling、Save/Load Workspace Stateなど）は後で実装
@@ -7897,32 +8697,24 @@ public class BrowserController extends JFrame {
         menuBar.add(viewer2DMenu);
 
         // ========== 3D Viewerメニュー ==========
-        // HOROS-20240407準拠: MainMenu.xib 1371行目
+        // HOROS-20240407準拠: MainMenu.xib の 3D Viewer メニュー構成に完全に準拠
+        // グループ: MPR系 / 描画系(MIP・VR・SR・Endo) / 操作(Reset・Revert) /
+        //          方向ビュー / FlyThru / Curved Path / Scissor / 3Dプリセット
+        // 各グループ間はセパレータで区切り、項目の並び・位置を統一する
         viewer3DMenu = new javax.swing.JMenu(MenuResourceLoader.getString("menu_viewer_3d"));
 
-        // 3D MPR
+        // --- Group 1: MPR系 ---
         // HOROS-20240407準拠: MainMenu.xib 1374行目
         javax.swing.JMenuItem mprViewerItem = new javax.swing.JMenuItem(
                 MenuResourceLoader.getString("menu_viewer_3d_mpr"));
         mprViewerItem.addActionListener(e -> mprViewer(null));
         viewer3DMenu.add(mprViewerItem);
 
-        // 3D Curved-MPR
         // HOROS-20240407準拠: MainMenu.xib 1379行目
         javax.swing.JMenuItem cprViewerItem = new javax.swing.JMenuItem(
                 MenuResourceLoader.getString("menu_viewer_3d_curved_mpr"));
         cprViewerItem.addActionListener(e -> cprViewer(null));
         viewer3DMenu.add(cprViewerItem);
-
-        // 3D MIP
-        javax.swing.JMenuItem mipViewerItem = new javax.swing.JMenuItem("3D MIP");
-        mipViewerItem.addActionListener(e -> MIPViewer(null));
-        viewer3DMenu.add(mipViewerItem);
-
-        // 3D Volume Rendering
-        javax.swing.JMenuItem vrViewerItem = new javax.swing.JMenuItem("3D Volume Rendering");
-        vrViewerItem.addActionListener(e -> VRViewer(null));
-        viewer3DMenu.add(vrViewerItem);
 
         // 2D Orthogonal MPR
         // HOROS-20240407準拠: MainMenu.xib 1384行目
@@ -7933,15 +8725,32 @@ public class BrowserController extends JFrame {
 
         viewer3DMenu.addSeparator();
 
+        // --- Group 2: 3D描画系ビューア ---
+        javax.swing.JMenuItem mipViewerItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_mip", "3D MIP"));
+        mipViewerItem.addActionListener(e -> MIPViewer(null));
+        viewer3DMenu.add(mipViewerItem);
+
+        javax.swing.JMenuItem vrViewerItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_volume_rendering", "3D Volume Rendering"));
+        vrViewerItem.addActionListener(e -> VRViewer(null));
+        viewer3DMenu.add(vrViewerItem);
+
         // HOROS-20240407準拠: 3D Surface Rendering (MainMenu.xib 1402行目)
         javax.swing.JMenuItem surfaceRenderingItem = new javax.swing.JMenuItem(
                 MenuResourceLoader.getString("menu_viewer_3d_surface_rendering"));
         surfaceRenderingItem.addActionListener(e -> SRViewer(null));
         viewer3DMenu.add(surfaceRenderingItem);
 
+        // 3D Endoscopy
+        javax.swing.JMenuItem endoscopyItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_endoscopy", "3D Endoscopy"));
+        endoscopyItem.addActionListener(e -> endoscopyViewer(null));
+        viewer3DMenu.add(endoscopyItem);
+
         viewer3DMenu.addSeparator();
 
-        // Reset to Initial View
+        // --- Group 3: 操作 (Reset / Revert) ---
         // HOROS-20240407準拠: MainMenu.xib 1415行目
         javax.swing.JMenuItem reset3DItem = new javax.swing.JMenuItem(
                 MenuResourceLoader.getString("menu_viewer_3d_reset_view"));
@@ -7949,7 +8758,6 @@ public class BrowserController extends JFrame {
         reset3DItem.addActionListener(e -> resetImage(null));
         viewer3DMenu.add(reset3DItem);
 
-        // Revert Series
         // HOROS-20240407準拠: MainMenu.xib 1420行目
         javax.swing.JMenuItem revert3DItem = new javax.swing.JMenuItem(
                 MenuResourceLoader.getString("menu_viewer_3d_revert_series"));
@@ -7958,7 +8766,94 @@ public class BrowserController extends JFrame {
         revert3DItem.addActionListener(e -> revertSeries(null));
         viewer3DMenu.add(revert3DItem);
 
-        // 注: 3D Viewerメニューには他にも多くの項目がありますが、主要な項目のみ実装しています
+        viewer3DMenu.addSeparator();
+
+        // --- Group 4: 方向ビュー ---
+        // HOROS-20240407準拠: coView:/saView:/saViewOpposite:/axView:
+        javax.swing.JMenuItem coronalItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_coronal", "Coronal View"));
+        coronalItem.addActionListener(e -> openOrientationView(Viewer3DController.OrientationView.CORONAL));
+        viewer3DMenu.add(coronalItem);
+
+        javax.swing.JMenuItem leftSagittalItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_left_sagittal", "Left Sagittal View"));
+        leftSagittalItem.addActionListener(e -> openOrientationView(Viewer3DController.OrientationView.LEFT_SAGITTAL));
+        viewer3DMenu.add(leftSagittalItem);
+
+        javax.swing.JMenuItem rightSagittalItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_right_sagittal", "Right Sagittal View"));
+        rightSagittalItem.addActionListener(e -> openOrientationView(Viewer3DController.OrientationView.RIGHT_SAGITTAL));
+        viewer3DMenu.add(rightSagittalItem);
+
+        javax.swing.JMenuItem axialItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_axial", "Axial View"));
+        axialItem.addActionListener(e -> openOrientationView(Viewer3DController.OrientationView.AXIAL));
+        viewer3DMenu.add(axialItem);
+
+        viewer3DMenu.addSeparator();
+
+        // --- Group 5: FlyThru (HOROS: flyThruButtonMenu:) ---
+        javax.swing.JMenuItem flyThruAddItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_flythru_add", "Add FlyThru Point"));
+        flyThruAddItem.addActionListener(e -> flyThruButtonMenu(0));
+        viewer3DMenu.add(flyThruAddItem);
+
+        javax.swing.JMenuItem flyThruRemoveItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_flythru_remove", "Remove FlyThru Point"));
+        flyThruRemoveItem.addActionListener(e -> flyThruButtonMenu(1));
+        viewer3DMenu.add(flyThruRemoveItem);
+
+        javax.swing.JMenuItem flyThruResetItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_flythru_reset", "Reset FlyThru Path"));
+        flyThruResetItem.addActionListener(e -> flyThruButtonMenu(2));
+        viewer3DMenu.add(flyThruResetItem);
+
+        viewer3DMenu.addSeparator();
+
+        // --- Group 6: 3D Curved Path サブメニュー ---
+        javax.swing.JMenu curvedPathMenu = new javax.swing.JMenu(
+                LanguageManager.get("menu_viewer_3d_curved_path", "3D Curved Path"));
+        javax.swing.JMenuItem curvedPathLoad = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_curved_path_load", "Load from file..."));
+        curvedPathLoad.addActionListener(e -> loadBezierPath(null));
+        curvedPathMenu.add(curvedPathLoad);
+        javax.swing.JMenuItem curvedPathSave = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_curved_path_save", "Save to file..."));
+        curvedPathSave.addActionListener(e -> saveBezierPath(null));
+        curvedPathMenu.add(curvedPathSave);
+        viewer3DMenu.add(curvedPathMenu);
+
+        viewer3DMenu.addSeparator();
+
+        // --- Group 7: Scissor Editing サブメニュー ---
+        javax.swing.JMenu scissorMenu = new javax.swing.JMenu(
+                LanguageManager.get("menu_viewer_3d_scissor", "Scissor Editing"));
+        javax.swing.JMenuItem scissorSave = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_scissor_save", "Save"));
+        scissorSave.addActionListener(e -> scissorStateButtons(0));
+        scissorMenu.add(scissorSave);
+        javax.swing.JMenuItem scissorLoad = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_scissor_load", "Load"));
+        scissorLoad.addActionListener(e -> scissorStateButtons(1));
+        scissorMenu.add(scissorLoad);
+        javax.swing.JMenuItem scissorDelete = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_scissor_delete", "Delete"));
+        scissorDelete.addActionListener(e -> scissorStateButtons(2));
+        scissorMenu.add(scissorDelete);
+        viewer3DMenu.add(scissorMenu);
+
+        viewer3DMenu.addSeparator();
+
+        // --- Group 8: 3Dプリセット (HOROS: load3DSettings:/save3DSettings:) ---
+        javax.swing.JMenuItem presetSelectItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_preset_select", "Select 3D Preset..."));
+        presetSelectItem.addActionListener(e -> load3DSettings(null));
+        viewer3DMenu.add(presetSelectItem);
+
+        javax.swing.JMenuItem presetSaveItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_viewer_3d_preset_save", "Save Current State as 3D Preset..."));
+        presetSaveItem.addActionListener(e -> save3DSettings(null));
+        viewer3DMenu.add(presetSaveItem);
 
         menuBar.add(viewer3DMenu);
 
@@ -8018,7 +8913,7 @@ public class BrowserController extends JFrame {
         // HOROS-20240407準拠: MainMenu.xib 1578行目
         javax.swing.JMenuItem deselectAllROIItem = new javax.swing.JMenuItem(
                 MenuResourceLoader.getString("menu_roi_deselect_all"));
-        deselectAllROIItem.addActionListener(e -> roiSelectDeselectAll(null));
+        deselectAllROIItem.addActionListener(e -> roiSelectDeselectAll("deselect"));
         roiMenu.add(deselectAllROIItem);
 
         roiMenu.addSeparator();
@@ -8051,7 +8946,208 @@ public class BrowserController extends JFrame {
         roiDefaultsItem.addActionListener(e -> roiDefaults(null));
         roiMenu.add(roiDefaultsItem);
 
-        // 注: ROIメニューには他にも多くの項目がありますが、主要な項目のみ実装しています
+        roiMenu.addSeparator();
+
+        // --- Display options (HOROS: updateViews:) ---
+        javax.swing.JCheckBoxMenuItem roiInfoOnlyItem = new javax.swing.JCheckBoxMenuItem(
+                LanguageManager.get("menu_roi_display_info_only", "Display Info Only when ROI Selected"));
+        roiInfoOnlyItem.setSelected(com.oculus.jj.config.AppPreferences.isRoiInfoOnlyWhenSelected());
+        roiInfoOnlyItem.addActionListener(e -> updateViews(0));
+        roiMenu.add(roiInfoOnlyItem);
+
+        javax.swing.JCheckBoxMenuItem roiMouseOverItem = new javax.swing.JCheckBoxMenuItem(
+                LanguageManager.get("menu_roi_display_mouseover", "Display Info when mouse is over"));
+        roiMouseOverItem.addActionListener(e -> updateViews(1));
+        roiMenu.add(roiMouseOverItem);
+
+        javax.swing.JCheckBoxMenuItem roiNameOnlyItem = new javax.swing.JCheckBoxMenuItem(
+                LanguageManager.get("menu_roi_display_name_only", "Display Name Only"));
+        roiNameOnlyItem.addActionListener(e -> updateViews(2));
+        roiMenu.add(roiNameOnlyItem);
+
+        javax.swing.JCheckBoxMenuItem roiCobbItem = new javax.swing.JCheckBoxMenuItem(
+                LanguageManager.get("menu_roi_display_cobb", "Display Cobb angle"));
+        roiCobbItem.addActionListener(e -> updateViews(3));
+        roiMenu.add(roiCobbItem);
+
+        roiMenu.addSeparator();
+
+        // --- Thickness / Font ---
+        javax.swing.JMenuItem incThickItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_increase_thickness", "Increase Thickness"));
+        incThickItem.addActionListener(e -> increaseThickness(null));
+        roiMenu.add(incThickItem);
+
+        javax.swing.JMenuItem decThickItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_decrease_thickness", "Decrease Thickness"));
+        decThickItem.addActionListener(e -> decreaseThickness(null));
+        roiMenu.add(decThickItem);
+
+        javax.swing.JMenuItem incFontItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_increase_font", "Increase Font Size"));
+        incFontItem.addActionListener(e -> increaseFontSize(null));
+        roiMenu.add(incFontItem);
+
+        javax.swing.JMenuItem decFontItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_decrease_font", "Decrease Font Size"));
+        decFontItem.addActionListener(e -> decreaseFontSize(null));
+        roiMenu.add(decFontItem);
+
+        roiMenu.addSeparator();
+
+        // --- Flip ---
+        javax.swing.JMenuItem flipHItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_flip_horizontal", "Flip Horizontally"));
+        flipHItem.addActionListener(e -> flipROIHorizontally(null));
+        roiMenu.add(flipHItem);
+
+        javax.swing.JMenuItem flipVItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_flip_vertical", "Flip Vertically"));
+        flipVItem.addActionListener(e -> flipROIVertically(null));
+        roiMenu.add(flipVItem);
+
+        roiMenu.addSeparator();
+
+        // --- Statistics / Layer / Volume ---
+        javax.swing.JMenuItem roiHistItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_histogram", "Histogram of Selected ROI..."));
+        roiHistItem.addActionListener(e -> roiHistogram(null));
+        roiMenu.add(roiHistItem);
+
+        javax.swing.JMenuItem roiLayerItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_create_layer", "Create Layer from Selected ROI"));
+        roiLayerItem.addActionListener(e -> createLayerROIFromSelectedROI(null));
+        roiMenu.add(roiLayerItem);
+
+        javax.swing.JMenuItem roiVolumeItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_volume", "ROI Volume"));
+        roiVolumeItem.addActionListener(e -> roiVolume(null));
+        roiMenu.add(roiVolumeItem);
+
+        roiMenu.addSeparator();
+
+        // --- Generate / Delete Generated ---
+        javax.swing.JMenuItem roiGenItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_generate_missing", "Generate Missing ROIs"));
+        roiGenItem.addActionListener(e -> roiVolume(1));
+        roiMenu.add(roiGenItem);
+
+        javax.swing.JMenuItem roiDelGenItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_delete_generated", "Delete Generated ROIs"));
+        roiDelGenItem.addActionListener(e -> roiDeleteGeneratedROIs(null));
+        roiMenu.add(roiDelGenItem);
+
+        roiMenu.addSeparator();
+
+        // --- Erase / Restore Content ---
+        javax.swing.JMenuItem roiEraseItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_erase_content", "Erase Content"));
+        roiEraseItem.addActionListener(e -> roiVolumeEraseRestore(1));
+        roiMenu.add(roiEraseItem);
+
+        javax.swing.JMenuItem roiRestoreItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_restore_content", "Restore Content"));
+        roiRestoreItem.addActionListener(e -> roiVolumeEraseRestore(2));
+        roiMenu.add(roiRestoreItem);
+
+        roiMenu.addSeparator();
+
+        // --- Propagate ---
+        javax.swing.JMenuItem roiPropItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_propagate", "Propagate Selected ROI..."));
+        roiPropItem.addActionListener(e -> roiPropagateSetup(null));
+        roiMenu.add(roiPropItem);
+
+        javax.swing.JMenuItem roiPropSlabItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_propagate_slab", "Propagate Selected ROI to Current Thick Slab"));
+        roiPropSlabItem.addActionListener(e -> roiPropagateSlab(null));
+        roiMenu.add(roiPropSlabItem);
+
+        roiMenu.addSeparator();
+
+        // --- Group / UNGROUP ---
+        javax.swing.JMenuItem roiGroupItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_group", "Group Selected ROIs"));
+        roiGroupItem.addActionListener(e -> groupSelectedROIs(null));
+        roiMenu.add(roiGroupItem);
+
+        javax.swing.JMenuItem roiUngroupItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_ungroup", "Ungroup Selected ROIs"));
+        roiUngroupItem.addActionListener(e -> ungroupSelectedROIs(null));
+        roiMenu.add(roiUngroupItem);
+
+        roiMenu.addSeparator();
+
+        // --- Lock / Unlock ---
+        javax.swing.JMenuItem roiLockItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_lock", "Lock Selected ROIs"));
+        roiLockItem.addActionListener(e -> lockSelectedROIs(null));
+        roiMenu.add(roiLockItem);
+
+        javax.swing.JMenuItem roiUnlockItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_unlock", "Unlock Selected ROIs"));
+        roiUnlockItem.addActionListener(e -> unlockSelectedROIs(null));
+        roiMenu.add(roiUnlockItem);
+
+        roiMenu.addSeparator();
+
+        // --- Make unselectable / Selectable ---
+        javax.swing.JMenuItem roiUnselItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_unselectable", "Make Selected ROIs Unselectable"));
+        roiUnselItem.addActionListener(e -> makeSelectedROIsUnselectable(null));
+        roiMenu.add(roiUnselItem);
+
+        javax.swing.JMenuItem roiSelItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_make_selectable", "Make All ROIs Selectable"));
+        roiSelItem.addActionListener(e -> makeAllROIsSelectable(null));
+        roiMenu.add(roiSelItem);
+
+        roiMenu.addSeparator();
+
+        // --- Set Pixel Values / Grow Region / Brush ROIs ---
+        javax.swing.JMenuItem roiSetPixItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_set_pixel_values", "Set Pixel Values to..."));
+        roiSetPixItem.addActionListener(e -> roiSetPixelsSetup(null));
+        roiMenu.add(roiSetPixItem);
+
+        javax.swing.JMenuItem roiGrowItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_grow_region", "Grow Region (2D/3D Segmentation)..."));
+        roiGrowItem.addActionListener(e -> segmentationTest(null));
+        roiMenu.add(roiGrowItem);
+
+        javax.swing.JMenuItem roiBrushItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_brush", "Brush ROIs"));
+        roiBrushItem.addActionListener(e -> applyConvolutionOnSource(0));
+        roiMenu.add(roiBrushItem);
+
+        // --- Morphological brush ops (HOROS: morphoSelectedBrushROI:) ---
+        javax.swing.JMenuItem roiDilateItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_morpho_dilate", "Dilatation"));
+        roiDilateItem.addActionListener(e -> morphoSelectedBrushROI(1));
+        roiMenu.add(roiDilateItem);
+
+        javax.swing.JMenuItem roiCloseItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_morpho_close", "Closing"));
+        roiCloseItem.addActionListener(e -> morphoSelectedBrushROI(2));
+        roiMenu.add(roiCloseItem);
+
+        javax.swing.JMenuItem roiOpenItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_morpho_open", "Opening"));
+        roiOpenItem.addActionListener(e -> morphoSelectedBrushROI(3));
+        roiMenu.add(roiOpenItem);
+
+        roiMenu.addSeparator();
+
+        // --- Convert / Merge brush ---
+        javax.swing.JMenuItem roiConvertItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_convert_brush_polygon", "Convert Between Polygon / Brush ROIs"));
+        roiConvertItem.addActionListener(e -> convertBrushPolygon(null));
+        roiMenu.add(roiConvertItem);
+
+        javax.swing.JMenuItem roiMergeItem = new javax.swing.JMenuItem(
+                LanguageManager.get("menu_roi_merge_brush", "Merge Selected Brush ROIs"));
+        roiMergeItem.addActionListener(e -> mergeBrushROI(null));
+        roiMenu.add(roiMergeItem);
 
         menuBar.add(roiMenu);
 
@@ -8108,20 +9204,19 @@ public class BrowserController extends JFrame {
         javax.swing.JMenuItem minimizeItem = new javax.swing.JMenuItem(
                 MenuResourceLoader.getString("menu_window_minimize"));
         minimizeItem.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_M, 0));
-        minimizeItem.addActionListener(e -> setState(java.awt.Frame.ICONIFIED));
+        minimizeItem.addActionListener(e -> minimizeMenuOwnerWindow(e));
         windowMenu.add(minimizeItem);
 
         // Resize Window サブメニュー
         // HOROS-20240407準拠: MainMenu.xib 1897行目
+        // HOROS: DCMView.m:13321 - resizeWindow: tag 0..5 → resizeWindowToScale:
+        // 25%/50%/100%/200%/300%: 画像ズーム倍率 / iPod Video: 320pxを基準に画像をフィット
         javax.swing.JMenu resizeWindowMenu = new javax.swing.JMenu(MenuResourceLoader.getString("menu_window_resize"));
-        String[] resizePercentages = { "25%", "50%", "100%", "200%", "300%", "iPod Video" };
-        for (int i = 0; i < resizePercentages.length; i++) {
-            javax.swing.JMenuItem resizeItem = new javax.swing.JMenuItem(resizePercentages[i]);
-            // final int tag = i;
-            resizeItem.addActionListener(e -> {
-                int p = Integer.parseInt(((javax.swing.JMenuItem) e.getSource()).getText().replace("%", ""));
-                resizeWindowByPercent(p);
-            });
+        String[] resizeLabels = { "25%", "50%", "100%", "200%", "300%", "iPod Video" };
+        for (int i = 0; i < resizeLabels.length; i++) {
+            javax.swing.JMenuItem resizeItem = new javax.swing.JMenuItem(resizeLabels[i]);
+            final int tag = i;
+            resizeItem.addActionListener(e -> resizeWindowToScale(tag));
             resizeWindowMenu.add(resizeItem);
         }
         windowMenu.add(resizeWindowMenu);
@@ -8160,6 +9255,12 @@ public class BrowserController extends JFrame {
 
         windowMenu.addSeparator();
 
+        // Bring All to Front (HOROS: MainMenu.xib 1949 - arrangeInFront:)
+        javax.swing.JMenuItem bringToFrontItem = new javax.swing.JMenuItem(
+                MenuResourceLoader.getString("menu_window_bring_all_to_front"));
+        bringToFrontItem.addActionListener(e -> bringAllToFront());
+        windowMenu.add(bringToFrontItem);
+
         menuBar.add(windowMenu);
 
         // ========== Helpメニュー ==========
@@ -8174,12 +9275,1187 @@ public class BrowserController extends JFrame {
 
         javax.swing.JMenuItem aboutItem = new javax.swing.JMenuItem(MenuResourceLoader.getString("file_about"));
         aboutItem.addActionListener(e -> JOptionPane.showMessageDialog(this,
-                "OculusJJ - Advanced DICOM Viewer\nVersion 1.0\nBased on Horos-20240407 Architecture"));
+                "OculusJJ - Advanced DICOM Viewer\nVersion 1.0\nOpen-source medical imaging for veterinary practice."));
         helpMenu.add(aboutItem);
 
         menuBar.add(helpMenu);
 
+        // HOROS-20240407準拠: 各メニュー・サブメニュー・メニュー項目にアクション識別子を付与
+        // （MainMenu.xib autoenablesItems="YES" + Responder Chain + validateMenuItem: 相当）
+        // File menu
+        tagMenu(fileMenu, "fileMenu");
+        tagMenu(showDatabaseItem, "showDatabase");
+        tagMenu(drawerToggleItem, "drawerToggle");
+        tagMenu(comparativeToggleItem, "comparativeToggle");
+        tagMenu(prefMenuItem, "preferences");
+        tagMenu(newDatabaseFolderItem, "newDatabaseFolder");
+        tagMenu(openDatabaseFolderItem, "openDatabaseFolder");
+        tagMenu(albumsMenu, "albumsMenu");
+        tagMenu(addAlbumItem, "addAlbum");
+        tagMenu(addSmartAlbumItem, "addSmartAlbum");
+        tagMenu(addSelectedStudiesItem, "addSelectedStudiesToAlbum");
+        tagMenu(deleteAlbumItem, "deleteAlbum");
+        tagMenu(saveAlbumsItem, "saveAlbums");
+        tagMenu(importAlbumsItem, "importAlbums");
+        tagMenu(defaultAlbumsItem, "defaultAlbums");
+        tagMenu(reportMenu, "reportMenu");
+        tagMenu(openReportItem, "openReport");
+        tagMenu(deleteReportItem, "deleteReport");
+        tagMenu(convertToPDFItem, "convertToPDF");
+        tagMenu(convertToDICOMSRItem, "convertToDICOMSR");
+        tagMenu(importMenu, "importMenu");
+        tagMenu(importFilesItem, "importFiles");
+        tagMenu(importURLItem, "importURL");
+        tagMenu(importRawDataItem, "importRawData");
+        tagMenu(exportMenu, "exportMenu");
+        tagMenu(export2PACSItem, "export2PACS");
+        tagMenu(exportMovieItem, "exportMovie");
+        tagMenu(exportJPEGItem, "exportJPEG");
+        tagMenu(exportRAWItem, "exportRAW");
+        tagMenu(exportTIFFItem, "exportTIFF");
+        tagMenu(exportDICOMFileItem, "exportDICOMFile");
+        tagMenu(exportEmailItem, "exportEmail");
+        tagMenu(exportPhotosItem, "exportPhotos");
+        tagMenu(saveDBListItemItem, "saveDBListAs");
+        tagMenu(burnItem, "burn");
+        tagMenu(anonymizeItem, "anonymize");
+        tagMenu(copyToDBFolderItem, "copyToDBFolder");
+        tagMenu(searchItem, "search");
+        tagMenu(mergeStudiesItem, "mergeStudies");
+        tagMenu(deleteExamItem, "deleteExam");
+        tagMenu(metaDataItem, "metaData");
+        tagMenu(compressFilesItem, "compressFiles");
+        tagMenu(decompressFilesItem, "decompressFiles");
+        tagMenu(rebuildDatabaseItem, "rebuildDatabase");
+        tagMenu(rebuildSQLItem, "rebuildSQL");
+        tagMenu(rebuildThumbnailsItem, "rebuildThumbnails");
+        tagMenu(closeWindowItem, "closeWindow");
+        tagMenu(pageSetupItem, "pageSetup");
+        tagMenu(printItem, "print");
+        tagMenu(dicomPrintItem, "dicomPrint");
+
+        // Network menu
+        tagMenu(networkMenu, "networkMenu");
+        tagMenu(networkExport2PACSItem, "networkExport2PACS");
+        tagMenu(queryDICOMItem, "queryDICOM");
+        tagMenu(querySelectedStudyItem, "querySelectedStudy");
+        tagMenu(autoQueryItem, "autoQuery");
+        tagMenu(autoQueryRefreshItem, "autoQueryRefresh");
+        tagMenu(retrievePODItem, "retrievePOD");
+        tagMenu(refreshPODItem, "refreshPOD");
+        tagMenu(abortStoreSCUItem, "abortStoreSCU");
+        tagMenu(networkLogsItem, "networkLogs");
+        tagMenu(preferencesItem, "preferences");
+        tagMenu(pacsQuerySettingsItem, "pacsQuerySettings");
+
+        // Edit menu
+        tagMenu(editMenu, "editMenu");
+        tagMenu(undoItem, "undo");
+        tagMenu(redoItem, "redo");
+        tagMenu(cutItem, "cut");
+        tagMenu(copyItem, "copy");
+        tagMenu(pasteItem, "paste");
+        tagMenu(selectAllItem, "selectAll");
+
+        // Format menu
+        tagMenu(formatMenu, "formatMenu");
+        tagMenu(customizeToolbarItem, "customizeToolbar");
+        tagMenu(fullscreenItem, "fullscreen");
+        tagMenu(fontMenu, "fontMenu");
+        tagMenu(showFontsItem, "showFonts");
+        tagMenu(boldItem, "bold");
+        tagMenu(italicItem, "italic");
+        tagMenu(biggerItem, "bigger");
+        tagMenu(smallerItem, "smaller");
+        tagMenu(showColorsItem, "showColors");
+
+        // 2D Viewer menu
+        tagMenu(viewer2DMenu, "viewer2DMenu");
+        tagMenu(nextSeriesItem, "nextSeries");
+        tagMenu(previousSeriesItem, "previousSeries");
+        tagMenu(nextPatientItem, "nextPatient");
+        tagMenu(previousPatientItem, "previousPatient");
+        tagMenu(seriesListItem, "seriesList");
+        tagMenu(convertBWRGBMenu, "convertBWRGBMenu");
+        tagChildMenuItems(convertBWRGBMenu, "convertBWRGB");
+        tagMenu(resetImageViewItem, "resetImageView");
+        tagMenu(revertSeriesItem, "revertSeries");
+        tagMenu(scaleMenu, "scaleMenu");
+        tagChildMenuItems(scaleMenu, "scale");
+        tagMenu(sortByMenu, "sortByMenu");
+        tagChildMenuItems(sortByMenu, "sortBy");
+        tagMenu(orientationMenu, "orientationMenu");
+        tagChildMenuItems(orientationMenu, "orientation");
+        tagMenu(calibrateItem, "calibrate");
+        tagMenu(threeDPanelItem, "threeDPanel");
+        tagMenu(navigatorItem, "navigator");
+        tagMenu(flipSeriesItem, "flipSeries");
+        tagMenu(useVOILUTItem, "useVOILUT");
+        tagMenu(displayOverlaysItem, "displayOverlays");
+        tagMenu(dicomMetaDataItem, "dicomMetaData");
+        tagMenu(convertSUVItem, "convertSUV");
+        tagMenu(fuseItem, "fuse");
+        tagMenu(flattenFusedItem, "flattenFused");
+        tagMenu(propagateSettingsItem, "propagateSettings");
+        tagMenu(dontPropagateWLWWItem, "dontPropagateWLWW");
+        tagMenu(propagateInSeriesItem, "propagateInSeries");
+        tagMenu(zoomParallelItem, "zoomParallel");
+        tagMenu(syncSeriesMenu, "syncSeriesMenu");
+        tagChildMenuItems(syncSeriesMenu, "syncSeries");
+        tagMenu(syncDifferentItem, "syncDifferent");
+        tagMenu(keyImageItem, "keyImage");
+        tagMenu(markAllKeyItem, "markAllKey");
+        tagMenu(unmarkAllKeyItem, "unmarkAllKey");
+        tagMenu(markROIsKeyItem, "markROIsKey");
+        tagMenu(saveDICOMSCItem, "saveDICOMSC");
+        tagMenu(exportKeySCItem, "exportKeySC");
+        tagMenu(findNextKeyItem, "findNextKey");
+        tagMenu(findPrevKeyItem, "findPrevKey");
+        tagMenu(subtractionMenu, "subtractionMenu");
+        tagChildMenuItems(subtractionMenu, "subCtrlParam");
+        tagMenu(subCtrlOnOffItem, "subCtrlOnOff");
+        tagMenu(newMaskItem, "subCtrlNewMask");
+        tagMenu(subSharpenItem, "subSharpen");
+        tagMenu(annotationsMenu, "annotationsMenu");
+        tagMenu(openAnnotationsItem, "annotationsOpen");
+        tagMenu(windowWidthLevelMenu, "windowWidthLevelMenu");
+        tagMenu(applyWindowProtocolItem, "applyWindowProtocol");
+        tagMenu(resetWLWWItem, "resetWLWW");
+        tagMenu(clutMenu, "clutMenu");
+        tagChildMenuItems(clutMenu, "applyCLUT");
+        tagMenu(clutBarMenu, "clutBarMenu");
+        tagMenu(clutBarUnavailableItem, "clutBarUnavailable");
+        tagMenu(opacityMenu, "opacityMenu");
+        tagChildMenuItems(opacityMenu, "applyOpacity");
+        tagMenu(convolutionMenu, "convolutionMenu");
+        tagChildMenuItems(convolutionMenu, "applyConvolution");
+        tagMenu(resampleItem, "resample");
+        tagMenu(item12Bit, "item12Bit");
+        tagMenu(workspaceMenu, "workspaceMenu");
+        tagMenu(saveWorkspaceItem, "saveWorkspace");
+        tagMenu(loadWorkspaceItem, "loadWorkspace");
+        tagMenu(resetWorkspaceItem, "resetWorkspace");
+
+        // 3D Viewer menu
+        tagMenu(viewer3DMenu, "viewer3DMenu");
+        tagMenu(mprViewerItem, "mprViewer");
+        tagMenu(cprViewerItem, "cprViewer");
+        tagMenu(orthogonalMPRItem, "orthogonalMPR");
+        tagMenu(mipViewerItem, "mipViewer");
+        tagMenu(vrViewerItem, "vrViewer");
+        tagMenu(surfaceRenderingItem, "surfaceRendering");
+        tagMenu(endoscopyItem, "endoscopy");
+        tagMenu(reset3DItem, "reset3D");
+        tagMenu(revert3DItem, "revert3D");
+        tagMenu(coronalItem, "coronal");
+        tagMenu(leftSagittalItem, "leftSagittal");
+        tagMenu(rightSagittalItem, "rightSagittal");
+        tagMenu(axialItem, "axial");
+        tagMenu(flyThruAddItem, "flyThruAdd");
+        tagMenu(flyThruRemoveItem, "flyThruRemove");
+        tagMenu(flyThruResetItem, "flyThruReset");
+        tagMenu(curvedPathMenu, "curvedPathMenu");
+        tagMenu(curvedPathLoad, "curvedPathLoad");
+        tagMenu(curvedPathSave, "curvedPathSave");
+        tagMenu(scissorMenu, "scissorMenu");
+        tagMenu(scissorSave, "scissorSave");
+        tagMenu(scissorLoad, "scissorLoad");
+        tagMenu(scissorDelete, "scissorDelete");
+        tagMenu(presetSelectItem, "presetSelect");
+        tagMenu(presetSaveItem, "presetSave");
+
+        // ROI menu
+        tagMenu(roiMenu, "roiMenu");
+        tagMenu(importROIItem, "importROI");
+        tagMenu(saveSelectedROIItem, "saveSelectedROI");
+        tagMenu(saveSeriesROIItem, "saveSeriesROI");
+        tagMenu(deleteAllROIItem, "deleteAllROI");
+        tagMenu(deleteSameNameROIItem, "deleteSameNameROI");
+        tagMenu(selectAllROIItem, "selectAllROI");
+        tagMenu(deselectAllROIItem, "deselectAllROI");
+        tagMenu(roiManagerItem, "roiManager");
+        tagMenu(roiInfoItem, "roiInfo");
+        tagMenu(roiRenameItem, "roiRename");
+        tagMenu(roiDefaultsItem, "roiDefaults");
+        tagMenu(roiInfoOnlyItem, "roiInfoOnly");
+        tagMenu(roiMouseOverItem, "roiMouseOver");
+        tagMenu(roiNameOnlyItem, "roiNameOnly");
+        tagMenu(roiCobbItem, "roiCobb");
+        tagMenu(incThickItem, "incThick");
+        tagMenu(decThickItem, "decThick");
+        tagMenu(incFontItem, "incFont");
+        tagMenu(decFontItem, "decFont");
+        tagMenu(flipHItem, "flipH");
+        tagMenu(flipVItem, "flipV");
+        tagMenu(roiHistItem, "roiHist");
+        tagMenu(roiLayerItem, "roiLayer");
+        tagMenu(roiVolumeItem, "roiVolume");
+        tagMenu(roiGenItem, "roiGen");
+        tagMenu(roiDelGenItem, "roiDelGen");
+        tagMenu(roiEraseItem, "roiErase");
+        tagMenu(roiRestoreItem, "roiRestore");
+        tagMenu(roiPropItem, "roiProp");
+        tagMenu(roiPropSlabItem, "roiPropSlab");
+        tagMenu(roiGroupItem, "roiGroup");
+        tagMenu(roiUngroupItem, "roiUngroup");
+        tagMenu(roiLockItem, "roiLock");
+        tagMenu(roiUnlockItem, "roiUnlock");
+        tagMenu(roiUnselItem, "roiUnsel");
+        tagMenu(roiSelItem, "roiSel");
+        tagMenu(roiSetPixItem, "roiSetPix");
+        tagMenu(roiGrowItem, "roiGrow");
+        tagMenu(roiBrushItem, "roiBrush");
+        tagMenu(roiDilateItem, "roiDilate");
+        tagMenu(roiCloseItem, "roiClose");
+        tagMenu(roiOpenItem, "roiOpen");
+        tagMenu(roiConvertItem, "roiConvert");
+        tagMenu(roiMergeItem, "roiMerge");
+
+        // Plugins menu
+        tagMenu(pluginsMenu, "pluginsMenu");
+        tagMenu(imageFiltersMenu, "imageFiltersMenu");
+        tagMenu(roiToolsMenu, "roiToolsMenu");
+        tagMenu(othersMenu, "othersMenu");
+        tagMenu(databasePluginsMenu, "databasePluginsMenu");
+        tagMenu(pluginsManagerItem, "pluginsManager");
+
+        // Recent Studies menu
+        tagMenu(recentStudiesMenu, "recentStudiesMenu");
+        tagMenu(emptyItem, "recentEmpty");
+
+        // Window menu
+        tagMenu(windowMenu, "windowMenu");
+        tagMenu(minimizeItem, "minimize");
+        tagMenu(resizeWindowMenu, "resizeWindowMenu");
+        tagChildMenuItems(resizeWindowMenu, "resizeWindowItem");
+        tagMenu(tile2DItem, "tile2D");
+        tagMenu(tile3DItem, "tile3D");
+        tagMenu(closeAllViewersItem, "closeAllViewers");
+        tagMenu(bringToFrontItem, "bringAllToFront");
+
+        // Help menu
+        tagMenu(helpMenu, "helpMenu");
+        tagMenu(shortcutsItem, "shortcuts");
+        tagMenu(aboutItem, "about");
+
+        attachMenuValidation(menuBar, this);
+        validateMenuBarForWindow(menuBar, this);
         setJMenuBar(menuBar);
+    }
+
+    /**
+     * HOROS-20240407準拠: メニュー項目にアクション識別子 (horosAction) を設定する
+     */
+    public static void tagMenu(javax.swing.JComponent item, String action) {
+        if (item != null && action != null) {
+            item.putClientProperty("horosAction", action);
+        }
+    }
+
+    /**
+     * HOROS-20240407準拠: サブメニュー内の全子JMenuItemに同一アクション識別子を設定する
+     */
+    private static void tagChildMenuItems(javax.swing.JMenu menu, String action) {
+        if (menu == null || action == null) {
+            return;
+        }
+        for (int i = 0; i < menu.getMenuComponentCount(); i++) {
+            java.awt.Component comp = menu.getMenuComponent(i);
+            if (comp instanceof javax.swing.JMenuItem) {
+                javax.swing.JMenuItem child = (javax.swing.JMenuItem) comp;
+                child.putClientProperty("horosAction", action);
+            }
+        }
+    }
+
+    /**
+     * メニューイベントの発生元コンポーネントまたはフォーカス状態から対象ウィンドウを特定する
+     */
+    private java.awt.Window resolveMenuOwnerWindow(java.awt.event.ActionEvent e) {
+        if (e != null && e.getSource() instanceof javax.swing.JComponent) {
+            javax.swing.JComponent comp = (javax.swing.JComponent) e.getSource();
+            Object prop = comp.getClientProperty("horosOwnerWindow");
+            if (prop instanceof java.awt.Window) {
+                return (java.awt.Window) prop;
+            }
+            java.awt.Window ancestor = resolveWindowFromMenuComponent(comp);
+            if (ancestor != null) {
+                return ancestor;
+            }
+        }
+        java.awt.Window active = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().getActiveWindow();
+        return active != null ? active : this;
+    }
+
+    private static java.awt.Window resolveWindowFromMenuComponent(java.awt.Component comp) {
+        java.awt.Component cur = comp;
+        while (cur != null) {
+            if (cur instanceof javax.swing.JComponent) {
+                Object prop = ((javax.swing.JComponent) cur).getClientProperty("horosOwnerWindow");
+                if (prop instanceof java.awt.Window) {
+                    return (java.awt.Window) prop;
+                }
+            }
+            if (cur instanceof java.awt.Window) {
+                return (java.awt.Window) cur;
+            }
+            if (cur instanceof javax.swing.JPopupMenu) {
+                cur = ((javax.swing.JPopupMenu) cur).getInvoker();
+            } else {
+                cur = cur.getParent();
+            }
+        }
+        return null;
+    }
+
+    private javax.swing.JFrame resolveMenuOwnerFrame(java.awt.event.ActionEvent e) {
+        java.awt.Window w = resolveMenuOwnerWindow(e);
+        if (w instanceof ToolbarPanel && ((ToolbarPanel) w).getViewer() != null) {
+            return ((ToolbarPanel) w).getViewer();
+        }
+        if (w instanceof javax.swing.JFrame) {
+            return (javax.swing.JFrame) w;
+        }
+        return this;
+    }
+
+    private void closeMenuOwnerWindow(java.awt.event.ActionEvent e) {
+        javax.swing.JFrame target = resolveMenuOwnerFrame(e);
+        if (target != null) {
+            target.dispose();
+        }
+    }
+
+    private void minimizeMenuOwnerWindow(java.awt.event.ActionEvent e) {
+        javax.swing.JFrame target = resolveMenuOwnerFrame(e);
+        if (target != null) {
+            target.setState(java.awt.Frame.ICONIFIED);
+        }
+    }
+
+    private void handleShowDatabaseWindow(java.awt.event.ActionEvent e) {
+        java.awt.Window w = resolveMenuOwnerWindow(e);
+        if (w == this) {
+            toggleDatabaseOutlineVisibility();
+        } else {
+            setVisible(true);
+            if (getExtendedState() == java.awt.Frame.ICONIFIED) {
+                setExtendedState(java.awt.Frame.NORMAL);
+            }
+            toFront();
+            requestFocus();
+        }
+    }
+
+    /**
+     * HOROS-20240407準拠: ウインドウ種別（Cocoa First Responder Chain のコントローラ種別相当）
+     */
+    public enum WindowRole {
+        BROWSER,    // BrowserController.m
+        VIEWER_2D,  // ViewerController.m / DCMView.m
+        VIEWER_3D,  // VRController.m / SRController.m / EndoscopyViewer.m
+        MPR,        // MPRController.m / OrthogonalMPRController.m
+        CPR         // CPRController.m
+    }
+
+    /**
+     * HOROS-20240407準拠: メニューバーの各トップレベルJMenuおよび対象Windowに
+     * 動的メニュー検証リスナー（NSMenu autoenablesItems + validateMenuItem: 相当）を登録する
+     */
+    public static void attachMenuValidation(javax.swing.JMenuBar menuBar, java.awt.Window ownerWindow) {
+        if (menuBar == null) {
+            return;
+        }
+        if (ownerWindow != null) {
+            menuBar.putClientProperty("horosOwnerWindow", ownerWindow);
+            propagateOwnerWindow(menuBar, ownerWindow);
+        }
+        for (int i = 0; i < menuBar.getMenuCount(); i++) {
+            javax.swing.JMenu menu = menuBar.getMenu(i);
+            if (menu == null) {
+                continue;
+            }
+            if (Boolean.TRUE.equals(menu.getClientProperty("horosValidationAttached"))) {
+                continue;
+            }
+            menu.putClientProperty("horosValidationAttached", Boolean.TRUE);
+            menu.addMenuListener(new javax.swing.event.MenuListener() {
+                @Override
+                public void menuSelected(javax.swing.event.MenuEvent e) {
+                    java.awt.Window target = (java.awt.Window) menuBar.getClientProperty("horosOwnerWindow");
+                    if (target == null) {
+                        target = resolveWindowFromMenuComponent(menuBar);
+                    }
+                    validateMenuBar(menuBar, target);
+                }
+
+                @Override
+                public void menuDeselected(javax.swing.event.MenuEvent e) {
+                }
+
+                @Override
+                public void menuCanceled(javax.swing.event.MenuEvent e) {
+                }
+            });
+        }
+        if (ownerWindow != null) {
+            ownerWindow.addWindowFocusListener(new java.awt.event.WindowAdapter() {
+                @Override
+                public void windowGainedFocus(java.awt.event.WindowEvent e) {
+                    validateMenuBar(menuBar, ownerWindow);
+                }
+            });
+        }
+    }
+
+    public static void propagateOwnerWindow(javax.swing.JComponent root, java.awt.Window ownerWindow) {
+        if (root == null || ownerWindow == null) {
+            return;
+        }
+        root.putClientProperty("horosOwnerWindow", ownerWindow);
+        if (root instanceof javax.swing.JMenuBar) {
+            javax.swing.JMenuBar mb = (javax.swing.JMenuBar) root;
+            for (int i = 0; i < mb.getMenuCount(); i++) {
+                javax.swing.JMenu m = mb.getMenu(i);
+                if (m != null) {
+                    propagateOwnerWindow(m, ownerWindow);
+                }
+            }
+        } else if (root instanceof javax.swing.JMenu) {
+            javax.swing.JMenu menu = (javax.swing.JMenu) root;
+            for (int i = 0; i < menu.getMenuComponentCount(); i++) {
+                java.awt.Component c = menu.getMenuComponent(i);
+                if (c instanceof javax.swing.JComponent) {
+                    propagateOwnerWindow((javax.swing.JComponent) c, ownerWindow);
+                }
+            }
+        }
+    }
+
+    /**
+     * HOROS-20240407準拠: 指定されたメニューバーを対象ウィンドウのロール・状態に応じて検証・更新する
+     */
+    public static void validateMenuBar(javax.swing.JMenuBar menuBar, java.awt.Window ownerWindow) {
+        BrowserController browser = currentBrowser();
+        if (browser != null) {
+            browser.validateMenuBarForWindow(menuBar, ownerWindow);
+        }
+    }
+
+    /**
+     * HOROS-20240407準拠: 各ウインドウ（BrowserController / ViewerController / Viewer3DController /
+     * MPRController / CPRController）の Responder Chain および validateMenuItem: に準拠して
+     * メニュー項目の有効/無効（グレーアウト）およびチェック状態を動的に更新する。
+     */
+    public void validateMenuBarForWindow(javax.swing.JMenuBar menuBar, java.awt.Window ownerWindow) {
+        if (menuBar == null) {
+            return;
+        }
+        java.awt.Window resolvedWindow = ownerWindow;
+        if (resolvedWindow == null) {
+            Object prop = menuBar.getClientProperty("horosOwnerWindow");
+            if (prop instanceof java.awt.Window) {
+                resolvedWindow = (java.awt.Window) prop;
+            } else {
+                resolvedWindow = resolveWindowFromMenuComponent(menuBar);
+            }
+        }
+        if (resolvedWindow == null) {
+            resolvedWindow = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().getActiveWindow();
+        }
+        if (resolvedWindow == null) {
+            resolvedWindow = this;
+        }
+
+        WindowRole role = determineWindowRole(resolvedWindow);
+        ViewerController viewer2D = resolveViewer2D(resolvedWindow);
+
+        for (int i = 0; i < menuBar.getMenuCount(); i++) {
+            javax.swing.JMenu menu = menuBar.getMenu(i);
+            if (menu != null) {
+                // トップレベルJMenu自体は常に開けるように有効化し、内部項目をグレーアウト制御する（HOROS NSMenu準拠）
+                menu.setEnabled(true);
+                validateMenuChildren(menu, role, resolvedWindow, viewer2D);
+            }
+        }
+    }
+
+    private WindowRole determineWindowRole(java.awt.Window w) {
+        if (w instanceof BrowserController) {
+            return WindowRole.BROWSER;
+        }
+        if (w instanceof ViewerController || w instanceof ToolbarPanel) {
+            return WindowRole.VIEWER_2D;
+        }
+        if (w instanceof Viewer3DController) {
+            return WindowRole.VIEWER_3D;
+        }
+        if (w instanceof MPRController) {
+            return WindowRole.MPR;
+        }
+        if (w instanceof CPRController) {
+            return WindowRole.CPR;
+        }
+        return WindowRole.BROWSER;
+    }
+
+    private ViewerController resolveViewer2D(java.awt.Window w) {
+        if (w instanceof ViewerController) {
+            return (ViewerController) w;
+        }
+        if (w instanceof ToolbarPanel && ((ToolbarPanel) w).getViewer() != null) {
+            return ((ToolbarPanel) w).getViewer();
+        }
+        List<ViewerController> displayed = ViewerController.getDisplayed2DViewers();
+        if (displayed != null && !displayed.isEmpty()) {
+            return displayed.get(displayed.size() - 1);
+        }
+        return null;
+    }
+
+    private boolean validateMenuChildren(javax.swing.JMenu menu, WindowRole role,
+            java.awt.Window ownerWindow, ViewerController viewer2D) {
+        boolean anyChildEnabled = false;
+        for (int i = 0; i < menu.getMenuComponentCount(); i++) {
+            java.awt.Component comp = menu.getMenuComponent(i);
+            if (comp instanceof javax.swing.JMenu) {
+                javax.swing.JMenu subMenu = (javax.swing.JMenu) comp;
+                String subAction = (String) subMenu.getClientProperty("horosAction");
+                // プラグインの空サブメニューや明示的に許可されたサブメニューの判定
+                boolean childrenEnabled = validateMenuChildren(subMenu, role, ownerWindow, viewer2D);
+                boolean subEnabled = evaluateSubMenuEnabled(subAction, childrenEnabled, role, ownerWindow, viewer2D);
+                subMenu.setEnabled(subEnabled);
+                if (subEnabled) {
+                    anyChildEnabled = true;
+                }
+            } else if (comp instanceof javax.swing.JMenuItem) {
+                javax.swing.JMenuItem item = (javax.swing.JMenuItem) comp;
+                String action = (String) item.getClientProperty("horosAction");
+                boolean enabled = validateMenuItemForWindow(action, item, role, ownerWindow, viewer2D);
+                item.setEnabled(enabled);
+                syncCheckBoxMenuItemState(action, item, viewer2D);
+                if (enabled) {
+                    anyChildEnabled = true;
+                }
+            }
+        }
+        return anyChildEnabled;
+    }
+
+    private boolean evaluateSubMenuEnabled(String subAction, boolean childrenEnabled,
+            WindowRole role, java.awt.Window ownerWindow, ViewerController viewer2D) {
+        if (subAction == null) {
+            return childrenEnabled;
+        }
+        switch (subAction) {
+            case "clutBarMenu":
+                return false;
+            case "albumsMenu":
+            case "importMenu":
+                return role == WindowRole.BROWSER;
+            case "reportMenu":
+                return role == WindowRole.BROWSER && hasDatabaseSelection();
+            case "resizeWindowMenu":
+                return role == WindowRole.VIEWER_2D;
+            case "curvedPathMenu":
+                if (role == WindowRole.CPR) {
+                    return true;
+                }
+                if (role == WindowRole.MPR && ownerWindow instanceof MPRController) {
+                    return ((MPRController) ownerWindow).getLayoutType() == MPRController.LayoutType.CURVED_MPR;
+                }
+                return false;
+            case "scissorMenu":
+                return role == WindowRole.VIEWER_3D;
+            case "imageFiltersMenu":
+            case "roiToolsMenu":
+            case "othersMenu":
+                return role == WindowRole.VIEWER_2D;
+            case "databasePluginsMenu":
+                return role == WindowRole.BROWSER;
+            default:
+                return childrenEnabled;
+        }
+    }
+
+    private void syncCheckBoxMenuItemState(String action, javax.swing.JMenuItem item, ViewerController viewer2D) {
+        if (!(item instanceof javax.swing.JCheckBoxMenuItem) || action == null) {
+            return;
+        }
+        javax.swing.JCheckBoxMenuItem cb = (javax.swing.JCheckBoxMenuItem) item;
+        DCMView view = viewer2D != null ? viewer2D.getImageView() : null;
+        switch (action) {
+            case "useVOILUT":
+                cb.setSelected(com.oculus.jj.config.AppPreferences.isUseVOILUT());
+                break;
+            case "propagateSettings":
+                cb.setSelected(DCMView.propagateSettings);
+                break;
+            case "subCtrlOnOff":
+                if (subCtrlOnOffItem != null) {
+                    cb.setSelected(subCtrlOnOffItem.isSelected());
+                }
+                break;
+            case "subSharpen":
+                if (subSharpenItem != null) {
+                    cb.setSelected(subSharpenItem.isSelected());
+                }
+                break;
+            case "item12Bit":
+                if (view != null) {
+                    cb.setSelected(view.isLUT12Bit());
+                }
+                break;
+            case "roiInfoOnly":
+                cb.setSelected(com.oculus.jj.config.AppPreferences.isRoiInfoOnlyWhenSelected());
+                break;
+            default:
+                break;
+        }
+    }
+
+    private boolean hasDatabaseSelection() {
+        return databaseOutline != null
+                && databaseOutline.getSelectedItems() != null
+                && !databaseOutline.getSelectedItems().isEmpty();
+    }
+
+    private int getSelectedStudyCountInBrowser() {
+        if (databaseOutline == null || databaseOutline.getSelectedItems() == null) {
+            return 0;
+        }
+        java.util.Set<com.oculus.jj.model.DicomStudy> studies = new java.util.HashSet<>();
+        for (Object obj : databaseOutline.getSelectedItems()) {
+            if (obj instanceof com.oculus.jj.model.DicomStudy) {
+                studies.add((com.oculus.jj.model.DicomStudy) obj);
+            } else if (obj instanceof com.oculus.jj.model.DicomSeries) {
+                com.oculus.jj.model.DicomSeries ser = (com.oculus.jj.model.DicomSeries) obj;
+                if (ser.getStudy() != null) {
+                    studies.add(ser.getStudy());
+                }
+            }
+        }
+        return studies.size();
+    }
+
+    private boolean hasReportInSelectedBrowserStudy() {
+        if (databaseOutline == null) {
+            return false;
+        }
+        Object sel = databaseOutline.getSelectedItem();
+        com.oculus.jj.model.DicomStudy study = null;
+        if (sel instanceof com.oculus.jj.model.DicomStudy) {
+            study = (com.oculus.jj.model.DicomStudy) sel;
+        } else if (sel instanceof com.oculus.jj.model.DicomSeries) {
+            study = ((com.oculus.jj.model.DicomSeries) sel).getStudy();
+        }
+        if (study == null) {
+            return false;
+        }
+        String url = study.getReportURL();
+        return url != null && !url.trim().isEmpty();
+    }
+
+    private boolean canDeleteSelectedAlbumInBrowser() {
+        if (albumTable == null) {
+            return false;
+        }
+        int row = albumTable.getSelectedRow();
+        List<com.oculus.jj.model.DicomAlbum> albums = getAlbumArray();
+        if (row <= 0 || albums == null || row >= albums.size()) {
+            return false;
+        }
+        com.oculus.jj.model.DicomAlbum album = albums.get(row);
+        return album != null && !"Database".equals(album.getName());
+    }
+
+    private java.util.List<com.oculus.jj.model.ROI> getSeriesROIsForView(DCMView view) {
+        java.util.List<com.oculus.jj.model.ROI> out = new java.util.ArrayList<>();
+        if (view == null || view.getDcmPixList() == null) {
+            return out;
+        }
+        java.util.Set<com.oculus.jj.model.ROI> seen =
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (DicomPix pix : view.getDcmPixList()) {
+            if (pix == null || pix.getROIs() == null) {
+                continue;
+            }
+            for (com.oculus.jj.model.ROI roi : pix.getROIs()) {
+                if (roi != null && seen.add(roi)) {
+                    out.add(roi);
+                }
+            }
+        }
+        return out;
+    }
+
+    private java.util.List<com.oculus.jj.model.ROI> getSelectedROIsForView(DCMView view) {
+        java.util.List<com.oculus.jj.model.ROI> out = new java.util.ArrayList<>();
+        if (view == null) {
+            return out;
+        }
+        if (view.getSelectedRoi() != null) {
+            out.add(view.getSelectedRoi());
+        }
+        for (com.oculus.jj.model.ROI roi : getSeriesROIsForView(view)) {
+            if (roi != view.getSelectedRoi() && roi.isSelected()) {
+                out.add(roi);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * HOROS-20240407準拠: `- (BOOL)validateMenuItem:(NSMenuItem *)menuItem` 相当
+     * 各ウィンドウコントローラ (BrowserController / ViewerController / VRController /
+     * MPRController / CPRController / AppController) が First Responder Chain で
+     * 応答・検証するルールを忠実に再現する。
+     */
+    private boolean validateMenuItemForWindow(String action, javax.swing.JMenuItem item,
+            WindowRole role, java.awt.Window ownerWindow, ViewerController viewer2D) {
+        if (action == null) {
+            // 動的追加アイテム（3D Mode メニューや Recent Studies の履歴項目など）はデフォルト有効
+            return true;
+        }
+
+        // 常に無効なプレースホルダ項目
+        if ("recentEmpty".equals(action)
+                || "clutBarUnavailable".equals(action)
+                || "zoomParallel".equals(action)) {
+            return false;
+        }
+
+        // 全ウインドウ共通で有効なグローバル項目 (AppController.m / NSWindow 応答)
+        switch (action) {
+            case "showDatabase":
+            case "preferences":
+            case "closeWindow":
+            case "pageSetup":
+            case "queryDICOM":
+            case "autoQuery":
+            case "autoQueryRefresh":
+            case "abortStoreSCU":
+            case "networkLogs":
+            case "pacsQuerySettings":
+            case "customizeToolbar":
+            case "fullscreen":
+            case "pluginsManager":
+            case "minimize":
+            case "bringAllToFront":
+            case "shortcuts":
+            case "about":
+                return true;
+            default:
+                break;
+        }
+
+        // Window メニューの動的項目 (AppController.m validateMenuItem:)
+        boolean has2DViewers = !ViewerController.getDisplayed2DViewers().isEmpty();
+        boolean has3DViewers = Viewer3DController.getActiveInstance() != null;
+        switch (action) {
+            case "tile2D":
+                return has2DViewers;
+            case "tile3D":
+                return has3DViewers;
+            case "closeAllViewers":
+                return has2DViewers || has3DViewers;
+            case "resizeWindowItem":
+                // DCMView.m resizeWindow: は 2D Viewer のみ応答
+                return role == WindowRole.VIEWER_2D;
+            default:
+                break;
+        }
+
+        // ウインドウ種別ごとの Responder Chain + validateMenuItem: 判定
+        switch (role) {
+            case BROWSER: {
+                boolean hasSel = hasDatabaseSelection();
+                switch (action) {
+                    // File メニュー (BrowserController.m)
+                    case "drawerToggle":
+                    case "comparativeToggle":
+                    case "newDatabaseFolder":
+                    case "openDatabaseFolder":
+                    case "addAlbum":
+                    case "addSmartAlbum":
+                    case "saveAlbums":
+                    case "importAlbums":
+                    case "defaultAlbums":
+                    case "importFiles":
+                    case "importURL":
+                    case "importRawData":
+                    case "saveDBListAs":
+                    case "search":
+                    case "rebuildDatabase":
+                    case "rebuildSQL":
+                        return true;
+                    case "deleteAlbum":
+                        return canDeleteSelectedAlbumInBrowser();
+                    case "addSelectedStudiesToAlbum":
+                    case "openReport":
+                    case "export2PACS":
+                    case "exportMovie":
+                    case "exportJPEG":
+                    case "exportTIFF":
+                    case "exportDICOMFile":
+                    case "exportEmail":
+                    case "exportPhotos":
+                    case "burn":
+                    case "anonymize":
+                    case "copyToDBFolder":
+                    case "deleteExam":
+                    case "metaData":
+                    case "compressFiles":
+                    case "decompressFiles":
+                    case "rebuildThumbnails":
+                    case "print":
+                    case "dicomPrint":
+                    case "networkExport2PACS":
+                    case "querySelectedStudy":
+                    case "retrievePOD":
+                        return hasSel;
+                    case "deleteReport":
+                    case "convertToPDF":
+                    case "convertToDICOMSR":
+                        return hasReportInSelectedBrowserStudy();
+                    case "mergeStudies":
+                        return getSelectedStudyCountInBrowser() >= 2;
+                    case "exportRAW":
+                        // Export to Raw は ViewerController 専用
+                        return false;
+                    // Network メニュー
+                    case "refreshPOD":
+                        return true;
+                    // Edit メニュー
+                    case "copy":
+                        return hasSel;
+                    case "undo":
+                    case "redo":
+                    case "cut":
+                    case "paste":
+                    case "selectAll":
+                        return false;
+                    // Format > Font メニュー
+                    case "showFonts":
+                    case "showColors":
+                        return true;
+                    case "bold":
+                    case "italic":
+                    case "bigger":
+                    case "smaller":
+                        return false;
+                    // BrowserController は 2D Viewer / 3D Viewer / ROI メニューのセレクタに応答しないため全てグレーアウト
+                    default:
+                        return false;
+                }
+            }
+
+            case VIEWER_2D: {
+                DCMView view = viewer2D != null ? viewer2D.getImageView() : getActiveDCMViewForEdit();
+                boolean hasImage = view != null && view.getCurDCM() != null;
+                int sliceCount = (view != null && view.getDcmPixList() != null) ? view.getDcmPixList().size() : 0;
+                boolean isVolume = sliceCount >= 2;
+                boolean hasAnyROI = !getSeriesROIsForView(view).isEmpty();
+                boolean hasSelectedROI = !getSelectedROIsForView(view).isEmpty();
+                boolean multi2DViewers = ViewerController.getDisplayed2DViewers().size() >= 2;
+                boolean subActive = isVolume && subCtrlOnOffItem != null && subCtrlOnOffItem.isSelected();
+
+                switch (action) {
+                    // File メニュー: ViewerController で応答する項目のみ有効、Database専用項目はグレーアウト
+                    case "export2PACS":
+                    case "exportMovie":
+                    case "exportJPEG":
+                    case "exportRAW":
+                    case "exportTIFF":
+                    case "exportDICOMFile":
+                    case "exportEmail":
+                    case "exportPhotos":
+                    case "anonymize":
+                    case "metaData":
+                    case "print":
+                    case "dicomPrint":
+                    case "networkExport2PACS":
+                        return hasImage;
+                    case "drawerToggle":
+                    case "comparativeToggle":
+                    case "newDatabaseFolder":
+                    case "openDatabaseFolder":
+                    case "addAlbum":
+                    case "addSmartAlbum":
+                    case "addSelectedStudiesToAlbum":
+                    case "deleteAlbum":
+                    case "saveAlbums":
+                    case "importAlbums":
+                    case "defaultAlbums":
+                    case "openReport":
+                    case "deleteReport":
+                    case "convertToPDF":
+                    case "convertToDICOMSR":
+                    case "importFiles":
+                    case "importURL":
+                    case "importRawData":
+                    case "saveDBListAs":
+                    case "burn":
+                    case "copyToDBFolder":
+                    case "search":
+                    case "mergeStudies":
+                    case "deleteExam":
+                    case "compressFiles":
+                    case "decompressFiles":
+                    case "rebuildDatabase":
+                    case "rebuildSQL":
+                    case "rebuildThumbnails":
+                    case "querySelectedStudy":
+                    case "retrievePOD":
+                    case "refreshPOD":
+                        return false;
+
+                    // Edit メニュー (ViewerController / DCMView)
+                    case "undo":
+                    case "copy":
+                    case "paste":
+                        return hasImage;
+                    case "redo":
+                        return hasImage && annotationUndoManager != null && annotationUndoManager.canRedo();
+                    case "cut":
+                        return hasSelectedROI;
+                    case "selectAll":
+                        return hasAnyROI;
+
+                    // Format > Font メニュー
+                    case "showFonts":
+                    case "bold":
+                    case "italic":
+                    case "bigger":
+                    case "smaller":
+                    case "showColors":
+                        return hasImage;
+
+                    // 2D Viewer メニュー (ViewerController.m validateMenuItem:)
+                    case "nextSeries":
+                    case "previousSeries":
+                    case "nextPatient":
+                    case "previousPatient":
+                    case "seriesList":
+                    case "convertBWRGB":
+                    case "resetImageView":
+                    case "revertSeries":
+                    case "scale":
+                    case "orientation":
+                    case "calibrate":
+                    case "useVOILUT":
+                    case "displayOverlays":
+                    case "dicomMetaData":
+                    case "convertSUV":
+                    case "propagateSettings":
+                    case "dontPropagateWLWW":
+                    case "propagateInSeries":
+                    case "syncSeries":
+                    case "syncDifferent":
+                    case "keyImage":
+                    case "markAllKey":
+                    case "unmarkAllKey":
+                    case "saveDICOMSC":
+                    case "exportKeySC":
+                    case "findNextKey":
+                    case "findPrevKey":
+                    case "annotationsOpen":
+                    case "applyWindowProtocol":
+                    case "resetWLWW":
+                    case "applyCLUT":
+                    case "applyOpacity":
+                    case "applyConvolution":
+                    case "item12Bit":
+                    case "saveWorkspace":
+                    case "loadWorkspace":
+                    case "resetWorkspace":
+                        return hasImage;
+                    case "markROIsKey":
+                        return hasAnyROI;
+                    case "sortBy":
+                    case "threeDPanel":
+                    case "navigator":
+                    case "flipSeries":
+                    case "resample":
+                    case "subCtrlOnOff":
+                    case "subCtrlNewMask":
+                        return isVolume;
+                    case "subSharpen":
+                    case "subCtrlParam":
+                        return subActive;
+                    case "fuse":
+                    case "flattenFused":
+                        return multi2DViewers;
+
+                    // 3D Viewer メニュー:
+                    // HOROS ViewerController.m は MPR/CPR/3D 起動アクション (Group 1 & 2) のみ実装し、
+                    // 2スライス以上のボリュームデータのときのみ有効。
+                    // Group 3〜8 (Reset 3D, Coronal/Sagittal/Axial, FlyThru, Curved Path, Scissor, 3D Preset) は
+                    // VRController / CPRController のセレクタであり 2D Viewer ではグレーアウトされる。
+                    case "mprViewer":
+                    case "cprViewer":
+                    case "orthogonalMPR":
+                    case "mipViewer":
+                    case "vrViewer":
+                    case "surfaceRendering":
+                    case "endoscopy":
+                        return isVolume;
+                    case "reset3D":
+                    case "revert3D":
+                    case "coronal":
+                    case "leftSagittal":
+                    case "rightSagittal":
+                    case "axial":
+                    case "flyThruAdd":
+                    case "flyThruRemove":
+                    case "flyThruReset":
+                    case "curvedPathLoad":
+                    case "curvedPathSave":
+                    case "scissorSave":
+                    case "scissorLoad":
+                    case "scissorDelete":
+                    case "presetSelect":
+                    case "presetSave":
+                        return false;
+
+                    // ROI メニュー (ViewerController.m validateMenuItem:)
+                    case "importROI":
+                    case "roiDefaults":
+                    case "roiInfoOnly":
+                    case "roiMouseOver":
+                    case "roiNameOnly":
+                    case "roiCobb":
+                    case "roiGrow":
+                        return hasImage;
+                    case "saveSeriesROI":
+                    case "deleteAllROI":
+                    case "selectAllROI":
+                    case "deselectAllROI":
+                    case "roiManager":
+                    case "roiVolume":
+                    case "roiGen":
+                    case "roiDelGen":
+                    case "roiSel":
+                    case "roiBrush":
+                        return hasAnyROI;
+                    case "saveSelectedROI":
+                    case "deleteSameNameROI":
+                    case "roiInfo":
+                    case "roiRename":
+                    case "incThick":
+                    case "decThick":
+                    case "incFont":
+                    case "decFont":
+                    case "flipH":
+                    case "flipV":
+                    case "roiHist":
+                    case "roiLayer":
+                    case "roiErase":
+                    case "roiRestore":
+                    case "roiProp":
+                    case "roiPropSlab":
+                    case "roiGroup":
+                    case "roiUngroup":
+                    case "roiLock":
+                    case "roiUnlock":
+                    case "roiUnsel":
+                    case "roiSetPix":
+                    case "roiDilate":
+                    case "roiClose":
+                    case "roiOpen":
+                    case "roiConvert":
+                    case "roiMerge":
+                        return hasSelectedROI;
+                    default:
+                        return false;
+                }
+            }
+
+            case VIEWER_3D: {
+                // VRController.m / SRController.m / EndoscopyViewer.m
+                switch (action) {
+                    // File メニュー (3D Viewer で対応するエクスポート・印刷のみ有効)
+                    case "exportMovie":
+                    case "exportJPEG":
+                    case "exportTIFF":
+                    case "exportDICOMFile":
+                    case "exportEmail":
+                    case "exportPhotos":
+                    case "print":
+                    case "dicomPrint":
+                    case "copy":
+                        return true;
+                    // 2D Viewer メニューのうち WL/WW・CLUT・Opacity は 3D Viewer でも利用可能
+                    case "applyWindowProtocol":
+                    case "resetWLWW":
+                    case "applyCLUT":
+                    case "applyOpacity":
+                        return true;
+                    // 3D Viewer メニュー:
+                    // Group 1 & 2 (3D/MPR 起動項目) と Group 6 (Curved Path) は VRController ではグレーアウト。
+                    // Group 3, 4, 5, 7, 8 (3D操作・方向ビュー・FlyThru・Scissor・3Dプリセット) が有効。
+                    case "reset3D":
+                    case "revert3D":
+                    case "coronal":
+                    case "leftSagittal":
+                    case "rightSagittal":
+                    case "axial":
+                    case "flyThruAdd":
+                    case "flyThruRemove":
+                    case "flyThruReset":
+                    case "scissorSave":
+                    case "scissorLoad":
+                    case "scissorDelete":
+                    case "presetSelect":
+                    case "presetSave":
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+
+            case MPR:
+            case CPR: {
+                // MPRController.m / OrthogonalMPRController.m / CPRController.m
+                boolean isCurved = (role == WindowRole.CPR)
+                        || (ownerWindow instanceof MPRController
+                                && ((MPRController) ownerWindow).getLayoutType() == MPRController.LayoutType.CURVED_MPR);
+                boolean is3DMPR = (ownerWindow instanceof MPRController
+                        && ((MPRController) ownerWindow).getLayoutType() == MPRController.LayoutType.THREE_D_MPR);
+                switch (action) {
+                    case "exportMovie":
+                    case "exportJPEG":
+                    case "exportTIFF":
+                    case "exportDICOMFile":
+                    case "exportEmail":
+                    case "exportPhotos":
+                    case "print":
+                    case "dicomPrint":
+                    case "copy":
+                    case "resetImageView":
+                    case "applyWindowProtocol":
+                    case "resetWLWW":
+                    case "applyCLUT":
+                    case "applyOpacity":
+                    case "reset3D":
+                    case "revert3D":
+                        return true;
+                    case "coronal":
+                    case "leftSagittal":
+                    case "rightSagittal":
+                    case "axial":
+                        return is3DMPR;
+                    case "curvedPathLoad":
+                    case "curvedPathSave":
+                        return isCurved;
+                    default:
+                        return false;
+                }
+            }
+
+            default:
+                return false;
+        }
     }
 
     private void showShortcutsDialog() {
@@ -8224,14 +10500,62 @@ public class BrowserController extends JFrame {
      * データベースフォルダを作成
      * HOROS-20240407準拠: - (IBAction) createDatabaseFolder:(id) sender (1860行目)
      */
+    /**
+     * データベースフォルダを作成
+     * HOROS-20240407準拠: - (IBAction) createDatabaseFolder:(id) sender (1860行目)
+     */
     public void createDatabaseFolder(Object sender) {
+        javax.swing.JFileChooser fc = new javax.swing.JFileChooser();
+        fc.setFileSelectionMode(javax.swing.JFileChooser.DIRECTORIES_ONLY);
+        fc.setAcceptAllFileFilterUsed(false);
+        fc.setDialogTitle(LanguageManager.get("db.new_folder.title", "New Database Folder"));
+        if (fc.showDialog(this, LanguageManager.get("db.new_folder.select", "Choose a location")) != javax.swing.JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        java.io.File base = fc.getSelectedFile();
+        String name = JOptionPane.showInputDialog(this,
+                LanguageManager.get("db.new_folder.name", "Database folder name"), "My Database");
+        if (name == null || name.trim().isEmpty()) {
+            return;
+        }
+        java.io.File dir = new java.io.File(base, name.trim());
+        if (dir.exists()) {
+            int ans = JOptionPane.showConfirmDialog(this,
+                    LanguageManager.get("db.new_folder.exists", "Folder already exists. Overwrite?"),
+                    LanguageManager.get("db.new_folder.title", "New Database Folder"),
+                    JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+            if (ans != JOptionPane.YES_OPTION) return;
+        }
+        if (dir.mkdirs()) {
+            new java.io.File(dir, DicomDatabase.OSIRIX_DATA_DIR_NAME).mkdirs();
+            infoFmt(dir.getAbsolutePath(), LanguageManager.get("db.new_folder.done", "Database folder created"));
+        } else {
+            infoFmt(LanguageManager.get("db.new_folder.fail", "Failed to create folder"),
+                    LanguageManager.get("db.new_folder.title", "New Database Folder"));
+        }
     }
 
     /**
-     * データベースを開く
+     * データベースフォルダを開く
      * HOROS-20240407準拠: -(IBAction)openDatabase:(id)sender (1843行目)
      */
     public void openDatabase(Object sender) {
+        javax.swing.JFileChooser fc = new javax.swing.JFileChooser();
+        fc.setFileSelectionMode(javax.swing.JFileChooser.DIRECTORIES_ONLY);
+        fc.setAcceptAllFileFilterUsed(false);
+        fc.setDialogTitle(LanguageManager.get("db.open.title", "Open Database Folder"));
+        if (fc.showDialog(this, LanguageManager.get("db.open.select", "Open")) != javax.swing.JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        DicomDatabase db = DicomDatabase.databaseAtPath(fc.getSelectedFile().getAbsolutePath());
+        if (db != null) {
+            DicomDatabase.setActiveLocalDatabase(db);
+            infoFmt(db.getName() != null ? db.getName() : "(opened)",
+                    LanguageManager.get("db.open.done", "Database opened"));
+        } else {
+            infoFmt(LanguageManager.get("db.open.fail", "No valid database found at the selected folder"),
+                    LanguageManager.get("db.open.title", "Open Database Folder"));
+        }
     }
 
     /**
@@ -8239,13 +10563,58 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction) saveAlbums:(id) sender (10811行目)
      */
     public void saveAlbums(Object sender) {
+        DicomDatabase db = DicomDatabase.activeLocalDatabase();
+        if (db == null) {
+            infoFmt(LanguageManager.get("db.album.no_db", "No active database."),
+                    LanguageManager.get("db.album.save.title", "Save Albums"));
+            return;
+        }
+        javax.swing.JFileChooser fc = new javax.swing.JFileChooser();
+        fc.setDialogTitle(LanguageManager.get("db.album.save.title", "Save Albums"));
+        fc.setSelectedFile(new java.io.File("DatabaseAlbums.albums"));
+        fc.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("OculusJJ albums (*.albums)", "albums"));
+        if (fc.showSaveDialog(this) != javax.swing.JFileChooser.APPROVE_OPTION) return;
+        java.io.File file = fc.getSelectedFile();
+        if (!file.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".albums")) {
+            file = new java.io.File(file.getAbsolutePath() + ".albums");
+        }
+        try {
+            db.saveAlbumsToPath(file.getAbsolutePath());
+            infoFmt(file.getAbsolutePath(), LanguageManager.get("db.album.save.ok", "Albums saved."));
+        } catch (Exception ex) {
+            infoFmt(String.valueOf(ex.getMessage()), LanguageManager.get("db.album.save.fail", "Save failed."));
+        }
     }
 
     /**
-     * アルバムを追加（インポート）
+     * アルバムをインポート
      * HOROS-20240407準拠: - (IBAction) addAlbums:(id) sender (10834行目)
+     * 簡易形式: 1行1アルバム名、条件付きは「名前|predicate」
      */
     public void addAlbums(Object sender) {
+        DicomDatabase db = DicomDatabase.activeLocalDatabase();
+        if (db == null) {
+            infoFmt(LanguageManager.get("db.album.no_db", "No active database."),
+                    LanguageManager.get("db.album.import.title", "Import Albums"));
+            return;
+        }
+        javax.swing.JFileChooser fc = new javax.swing.JFileChooser();
+        fc.setDialogTitle(LanguageManager.get("db.album.import.title", "Import Albums"));
+        fc.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("OculusJJ albums (*.albums)", "albums"));
+        if (fc.showDialog(this, LanguageManager.get("db.album.import.select", "Open")) != javax.swing.JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        java.io.File f = fc.getSelectedFile();
+        try {
+            int before = db.getAlbums().size();
+            db.loadAlbumsFromPath(f.getAbsolutePath());
+            int added = Math.max(0, db.getAlbums().size() - before);
+            refreshAlbums();
+            infoFmt(String.format(LanguageManager.get("db.album.import.done", "Imported {0} album(s)."), added),
+                    LanguageManager.get("db.album.import.title", "Import Albums"));
+        } catch (Exception ex) {
+            infoFmt(String.valueOf(ex.getMessage()), LanguageManager.get("db.album.import.fail", "Import failed"));
+        }
     }
 
     /**
@@ -8361,10 +10730,10 @@ public class BrowserController extends JFrame {
         // description = [description stringByAppendingFormat:NSLocalizedString(@"%@: %@
         // / ", nil), [_database isLocal] ? NSLocalizedString( @"Local Database", nil) :
         // NSLocalizedString( @"Remote Database", nil), [bs description]];
-        // if (bonjourBrowser != null && row > 0) {
-        // // BonjourBrowserからサービスを取得
-        // return bonjourBrowser.getServiceAtRow(row - 1);
-        // }
+        if (bonjourBrowser != null && row > 0) {
+            // BonjourBrowserからサービスを取得
+            return bonjourBrowser.getServiceAtRow(row - 1);
+        }
 
         // 現在はローカルデータベースのみサポート
         return null;
@@ -8492,21 +10861,225 @@ public class BrowserController extends JFrame {
      * レポートを削除
      * HOROS-20240407準拠: - (IBAction)deleteReport: (id)sender (18583行目)
      */
+    /**
+     * 現在アクティブなStudyを取得（ビューアから or データベース選択から）
+     * HOROS: [self databaseSelection] → study / [study valueForKey:@"study"]
+     */
+    private com.oculus.jj.model.DicomStudy activeStudy() {
+        DCMView view = getActiveDCMViewForEdit();
+        if (view != null && view.getCurDCM() != null) {
+            DicomPix pix = view.getCurDCM();
+            if (pix.getImageObj() != null && pix.getImageObj().getSeries() != null
+                    && pix.getImageObj().getSeries().getStudy() != null) {
+                return pix.getImageObj().getSeries().getStudy();
+            }
+        }
+        if (databaseOutline != null) {
+            Object sel = databaseOutline.getSelectedItem();
+            if (sel instanceof com.oculus.jj.model.DicomStudy) {
+                return (com.oculus.jj.model.DicomStudy) sel;
+            }
+            if (sel instanceof com.oculus.jj.model.DicomSeries) {
+                com.oculus.jj.model.DicomSeries s = (com.oculus.jj.model.DicomSeries) sel;
+                if (s.getStudy() != null) return s.getStudy();
+            }
+        }
+        return null;
+    }
+
     public void deleteReport(Object sender) {
+        com.oculus.jj.model.DicomStudy study = activeStudy();
+        if (study == null) {
+            infoFmt(LanguageManager.get("report.delete.no_study", "No study selected."),
+                    LanguageManager.get("report.title", "Report"));
+            return;
+        }
+        String url = study.getReportURL();
+        if (url == null || url.isEmpty()) {
+            infoFmt(LanguageManager.get("report.delete.none", "No report associated with this study."),
+                    LanguageManager.get("report.title", "Report"));
+            return;
+        }
+        int ans = JOptionPane.showConfirmDialog(this,
+                LanguageManager.get("report.delete.confirm", "Are you sure you want to delete the selected report?"),
+                LanguageManager.get("report.delete.title", "Delete Report"),
+                JOptionPane.YES_NO_OPTION, JOptionPane.QUESTION_MESSAGE);
+        if (ans != JOptionPane.YES_OPTION) return;
+        java.io.File f = new java.io.File(url);
+        boolean removed = f.delete();
+        study.setReportURL(null);
+        try {
+            DicomDatabase db = DicomDatabase.activeLocalDatabase();
+            if (db != null) db.save();
+        } catch (Exception ex) { /* ignore */ }
+        infoFmt(f.getAbsolutePath() + (removed ? " " + LanguageManager.get("report.delete.ok", "(deleted)") : " " + LanguageManager.get("report.delete.not_found", "(file not found / cleared)")),
+                LanguageManager.get("report.delete.title", "Delete Report"));
     }
 
     /**
      * レポートをPDFに変換
      * HOROS-20240407準拠: - (IBAction) convertReportToPDF: (id)sender (18542行目)
+     * [study saveReportAsPdfAtPath:] — Java版: 現在StudyのreportURL HTMLを
+     * JEditorPane の print() サポートでレンダリングし、PDFプリンタ（Windows の
+     * 「Microsoft Print to PDF」など）経由で保存する。
      */
     public void convertReportToPDF(Object sender) {
+        com.oculus.jj.model.DicomStudy study = activeStudy();
+        if (study == null) {
+            infoFmt(LanguageManager.get("report.pdf.no_study", "No study selected."),
+                    LanguageManager.get("report.title", "Report"));
+            return;
+        }
+        String url = study.getReportURL();
+        if (url == null || url.isEmpty()) {
+            infoFmt(LanguageManager.get("report.pdf.none",
+                    "No report associated with this study. Generate one first (File > Report > Open report)."),
+                    LanguageManager.get("report.title", "Report"));
+            return;
+        }
+        java.io.File html = new java.io.File(url);
+        if (!html.exists()) {
+            infoFmt(html.getAbsolutePath(),
+                    LanguageManager.get("report.pdf.missing", "Report file not found."));
+            return;
+        }
+        String base = study.getName() != null ? study.getName() : "Study";
+        int ans = JOptionPane.showConfirmDialog(this,
+                LanguageManager.get("report.pdf.hint",
+                        "This opens a print dialog. Choose a PDF printer (e.g. \"Microsoft Print to PDF\"), then save as \"" + base + "-Report.pdf\"."),
+                LanguageManager.get("report.pdf.title", "Convert to PDF"),
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE);
+        if (ans != JOptionPane.OK_OPTION) return;
+        final java.io.File htmlFile = html;
+        new Thread(() -> {
+            final Exception[] err = new Exception[1];
+            final boolean[] printed = { false };
+            try {
+                String htmlContent = new String(java.nio.file.Files.readAllBytes(htmlFile.toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                javax.swing.SwingUtilities.invokeAndWait(() -> {
+                    try {
+                        javax.swing.JEditorPane pane = new javax.swing.JEditorPane("text/html", htmlContent);
+                        pane.setOpaque(true);
+                        pane.setForeground(java.awt.Color.BLACK);
+                        java.awt.print.PrinterJob job = java.awt.print.PrinterJob.getPrinterJob();
+                        job.setJobName("OculusJJ Report - " + base);
+                        job.setPrintable((java.awt.print.Printable) pane, job.defaultPage());
+                        job.print();
+                        printed[0] = true;
+                    } catch (Exception ex) {
+                        err[0] = ex;
+                    }
+                });
+            } catch (Exception ex) {
+                err[0] = ex;
+            }
+            final boolean done = printed[0];
+            final Exception e = err[0];
+            javax.swing.SwingUtilities.invokeLater(() -> {
+                if (e != null) {
+                    infoFmt(String.valueOf(e.getMessage()),
+                            LanguageManager.get("report.pdf.fail", "PDF export failed"));
+                } else if (done) {
+                    infoFmt(LanguageManager.get("report.pdf.sent", "Sent to printer. Choose \"Save as PDF\" to save as a PDF file."),
+                            LanguageManager.get("report.pdf.title", "Convert to PDF"));
+                }
+            });
+        }, "report-pdf").start();
     }
 
     /**
-     * レポートをDICOM SRに変換
+     * レポートをDICOM SR（STUDY REPORT）に変換
      * HOROS-20240407準拠: - (IBAction) convertReportToDICOMSR: (id)sender (18494行目)
+     * [study saveReportAsDicomAtPath:] — Java版: dcm4che-core で
+     * STUDY REPORT (1.2.840.10008.5.1.4.1.1.88.33) 形式のDICOMオブジェクトを生成し、
+     * study.databaseに追加・保存する。
      */
     public void convertReportToDICOMSR(Object sender) {
+        com.oculus.jj.model.DicomStudy study = activeStudy();
+        if (study == null) {
+            infoFmt(LanguageManager.get("report.dcm.no_study", "No study selected."),
+                    LanguageManager.get("report.title", "Report"));
+            return;
+        }
+        String url = study.getReportURL();
+        if (url == null || url.isEmpty()) {
+            infoFmt(LanguageManager.get("report.dcm.none", "No report associated with this study. Generate one first."),
+                    LanguageManager.get("report.title", "Report"));
+            return;
+        }
+        javax.swing.JFileChooser fc = new javax.swing.JFileChooser();
+        String base = study.getName() != null ? study.getName() : "Study";
+        fc.setSelectedFile(new java.io.File(base + "-Report.dcm"));
+        fc.setDialogTitle(LanguageManager.get("report.dcm.save.title", "Save Report as DICOM SR"));
+        if (fc.showSaveDialog(this) != javax.swing.JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        java.io.File out = fc.getSelectedFile();
+        if (!out.getName().toLowerCase().endsWith(".dcm")) {
+            out = new java.io.File(out.getAbsolutePath() + ".dcm");
+        }
+        String htmlContent;
+        try {
+            htmlContent = new String(java.nio.file.Files.readAllBytes(new java.io.File(url).toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Exception ex) {
+            infoFmt(String.valueOf(ex.getMessage()), LanguageManager.get("report.dcm.fail", "DICOM SR export failed"));
+            return;
+        }
+        // HTML→プレーンテキストへ簡易変換（<p>/<br>は改行、タグ除去）
+        String text = htmlContent
+                .replaceAll("(?i)<\\s*(p|div|tr|h[1-6]|li|table)[^>]*>", "\n")
+                .replaceAll("(?i)<\\s*br\\s*/?\\s*>", "\n")
+                .replaceAll("(?i)<[^>]+>", "")
+                .replace("&nbsp;", " ")
+                .replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&amp;", "&").replace("&quot;", "\"")
+                .replaceAll("[ \\t]+\\n", "\n")
+                .replaceAll("\\n{3,}", "\n\n");
+
+        java.text.SimpleDateFormat dtF = new java.text.SimpleDateFormat("yyyyMMddHHmmss");
+        String nowDT = dtF.format(new java.util.Date());
+        String uidRoot = "1.2.826.0.1.3680043.8.498"; // OculusJJ private UID root
+        String sopUID = uidRoot + "." + System.currentTimeMillis() + "." + (System.nanoTime() % 100000L);
+        String studyUID = study.getStudyInstanceUID();
+        if (studyUID == null || studyUID.isEmpty())
+            studyUID = uidRoot + ".study." + System.currentTimeMillis();
+        String patientID = study.getPatientID() != null && !study.getPatientID().isEmpty()
+                ? study.getPatientID() : "UNKNOWN";
+
+        org.dcm4che3.data.Attributes attrs = new org.dcm4che3.data.Attributes();
+        attrs.setString(0x00080005, org.dcm4che3.data.VR.UI, "ISO_IR 100"); // SpecificCharacterSet
+        attrs.setString(0x00080016, org.dcm4che3.data.VR.UI, "1.2.840.10008.5.1.4.1.1.88.33"); // SOPClassUID (STUDY REPORT)
+        attrs.setString(0x00080018, org.dcm4che3.data.VR.UI, sopUID); // SOPInstanceUID
+        attrs.setString(0x00080020, org.dcm4che3.data.VR.DA, nowDT.substring(0, 8)); // StudyDate
+        attrs.setString(0x00080060, org.dcm4che3.data.VR.CS, "SR"); // Modality
+        attrs.setString(0x00081030, org.dcm4che3.data.VR.LO,
+                study.getName() != null ? study.getName() : "Study"); // StudyDescription
+        attrs.setString(0x00100020, org.dcm4che3.data.VR.SH, patientID); // PatientID
+        attrs.setString(0x0020000D, org.dcm4che3.data.VR.UI, studyUID); // StudyInstanceUID
+        attrs.setString(0x00400244, org.dcm4che3.data.VR.CS, "PRELIMINARY"); // ReportStatusID
+        attrs.setString(0x00400250, org.dcm4che3.data.VR.UI, "1.3.6.1.4.1.11456.9000.1.2.1.3.1"); // ReportClassID
+        attrs.setString(0x00400260, org.dcm4che3.data.VR.DT, nowDT); // ReportDateTime
+        attrs.setString(0x00404010, org.dcm4che3.data.VR.UT, text); // ReportDetailedDescription
+
+        java.io.File parent = out.getParentFile();
+        if (parent != null && !parent.exists())
+            parent.mkdirs();
+        try {
+            org.dcm4che3.io.DicomOutputStream dos = new org.dcm4che3.io.DicomOutputStream(out);
+            org.dcm4che3.data.Attributes fmi = new org.dcm4che3.data.Attributes();
+            fmi.setString(0x00020000, org.dcm4che3.data.VR.UI, "1.2.840.10008.5.1.4.1.1.88.33"); // MediaStorageSOPClassUID
+            fmi.setString(0x00020001, org.dcm4che3.data.VR.UI, sopUID); // MediaStorageSOPInstanceUID
+            fmi.setString(0x00020002, org.dcm4che3.data.VR.UI, "1.2.840.10008.1.2"); // TransferSyntaxUID (Explicit VR LE)
+            dos.writeFileMetaInformation(fmi);
+            dos.writeDataset(attrs, null);
+            dos.finish();
+            dos.close();
+            infoFmt(out.getAbsolutePath(), LanguageManager.get("report.dcm.done", "Report saved as DICOM SR"));
+        } catch (Exception ex) {
+            infoFmt(String.valueOf(ex.getMessage()), LanguageManager.get("report.dcm.fail", "DICOM SR export failed"));
+        }
     }
 
     /**
@@ -8546,7 +11119,7 @@ public class BrowserController extends JFrame {
         if (!file.getName().toLowerCase().endsWith(".jpg") && !file.getName().toLowerCase().endsWith(".jpeg")) {
             file = new java.io.File(file.getAbsolutePath() + ".jpg");
         }
-        exportImageSingle(view.curDCM, file, "JPEG", "Export to Email");
+        exportImageSingle(view, view.curDCM, file, "JPEG", "Export to Email", false);
         if (file.exists()) {
             try {
                 String dcm = (view.curDCM.getSeriesDescription() != null
@@ -8657,6 +11230,42 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction) mergeStudies:(id) sender (5501行目)
      */
     public void mergeStudies(Object sender) {
+        if (database == null || databaseOutline == null) {
+            infoFmt(LanguageManager.get("db.merge.no_db", "No active database."),
+                    LanguageManager.get("db.merge.title", "Merge Studies"));
+            return;
+        }
+        List<Object> selected = databaseOutline.getSelectedItems();
+        List<com.oculus.jj.model.DicomStudy> studies = new ArrayList<>();
+        for (Object item : selected) {
+            if (item instanceof com.oculus.jj.model.DicomStudy) {
+                com.oculus.jj.model.DicomStudy study = (com.oculus.jj.model.DicomStudy) item;
+                if (!studies.contains(study)) studies.add(study);
+            }
+        }
+        if (studies.size() < 2) {
+            infoFmt(LanguageManager.get("db.merge.no_selection", "Select at least two studies to merge."),
+                    LanguageManager.get("db.merge.title", "Merge Studies"));
+            return;
+        }
+        com.oculus.jj.model.DicomStudy destination = studies.get(0);
+        String warning = String.format(LanguageManager.get("db.merge.files_warning",
+                "Merge %d studies into '%s' in the database only? Source DICOM files are not changed; their original Study Instance UIDs remain, so reimport may recreate the old studies."),
+                studies.size(), destination.getName());
+        int answer = JOptionPane.showConfirmDialog(this, warning,
+                LanguageManager.get("db.merge.title", "Merge Studies"),
+                JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (answer != JOptionPane.YES_OPTION) return;
+        if (!database.mergeStudiesDatabaseOnly(destination, studies)) {
+            infoFmt(LanguageManager.get("db.merge.failed", "The database-only merge failed."),
+                    LanguageManager.get("db.merge.title", "Merge Studies"));
+            return;
+        }
+        refreshDatabase(null);
+        refreshAlbums();
+        if (databaseOutline != null) databaseOutline.selectStudy(destination);
+        infoFmt(String.format(LanguageManager.get("db.merge.done", "Merged %d source study/studies into the destination."),
+            studies.size() - 1), LanguageManager.get("db.merge.title", "Merge Studies"));
     }
 
     /**
@@ -8664,6 +11273,82 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction)delItem: (id)sender (5999行目)
      */
     public void delItem(Object sender) {
+        if (database == null || databaseOutline == null) {
+            infoFmt(LanguageManager.get("db.delete.no_db", "No active database."),
+                    LanguageManager.get("db.delete.title", "Delete Items"));
+            return;
+        }
+        List<Object> selected = databaseOutline.getSelectedItems();
+        if (selected.isEmpty()) {
+            infoFmt(LanguageManager.get("db.delete.no_selection", "Select one or more studies or series first."),
+                    LanguageManager.get("db.delete.title", "Delete Items"));
+            return;
+        }
+
+        List<com.oculus.jj.model.DicomStudy> studies = new ArrayList<>();
+        List<com.oculus.jj.model.DicomSeries> seriesList = new ArrayList<>();
+        for (Object item : selected) {
+            if (item instanceof com.oculus.jj.model.DicomStudy) {
+                studies.add((com.oculus.jj.model.DicomStudy) item);
+            } else if (item instanceof com.oculus.jj.model.DicomSeries) {
+                seriesList.add((com.oculus.jj.model.DicomSeries) item);
+            }
+        }
+        if (studies.isEmpty() && seriesList.isEmpty()) {
+            infoFmt(LanguageManager.get("db.delete.unsupported", "The selected rows cannot be deleted."),
+                    LanguageManager.get("db.delete.title", "Delete Items"));
+            return;
+        }
+
+        List<com.oculus.jj.model.DicomAlbum> albumArray = getAlbumArray();
+        int albumRow = albumTable != null ? albumTable.getSelectedRow() : -1;
+        com.oculus.jj.model.DicomAlbum currentAlbum = albumRow >= 0 && albumRow < albumArray.size()
+                ? albumArray.get(albumRow) : null;
+        boolean canRemoveFromAlbum = studies.size() > 0 && seriesList.isEmpty() && currentAlbum != null
+                && !"Database".equals(currentAlbum.getName())
+                && !Boolean.TRUE.equals(currentAlbum.isSmartAlbum());
+
+        String deleteFromDatabase = LanguageManager.get("db.delete.database_only", "Delete database records (keep DICOM files)");
+        String removeFromAlbum = LanguageManager.get("db.delete.remove_album", "Remove from current album");
+        String cancel = LanguageManager.get("common.cancel", "Cancel");
+        Object[] options = canRemoveFromAlbum
+                ? new Object[] { removeFromAlbum, deleteFromDatabase, cancel }
+                : new Object[] { deleteFromDatabase, cancel };
+        String detail = String.format(LanguageManager.get("db.delete.confirm",
+                "Delete %d study/study record(s)? Original DICOM files will remain on disk."), selected.size());
+        int choice = JOptionPane.showOptionDialog(this, detail,
+                LanguageManager.get("db.delete.title", "Delete Items"), JOptionPane.DEFAULT_OPTION,
+                JOptionPane.WARNING_MESSAGE, null, options, options[options.length - 1]);
+        if (choice < 0 || options[choice].equals(cancel)) return;
+
+        if (canRemoveFromAlbum && options[choice].equals(removeFromAlbum)) {
+            for (com.oculus.jj.model.DicomStudy study : studies) currentAlbum.removeStudiesObject(study);
+            if (!database.save()) {
+                infoFmt(LanguageManager.get("db.delete.failed", "Failed to update the album."),
+                        LanguageManager.get("db.delete.title", "Delete Items"));
+                return;
+            }
+        } else {
+            boolean deleted = true;
+            for (com.oculus.jj.model.DicomStudy study : studies) deleted &= database.deleteStudy(study);
+            for (com.oculus.jj.model.DicomSeries series : seriesList) deleted &= database.deleteSeries(series);
+            if (!deleted) {
+                outlineViewRefresh();
+                refreshAlbums();
+                infoFmt(LanguageManager.get("db.delete.failed", "Failed to update the database."),
+                        LanguageManager.get("db.delete.title", "Delete Items"));
+                return;
+            }
+            if (!database.save()) {
+                infoFmt(LanguageManager.get("db.delete.failed", "Failed to update the database."),
+                        LanguageManager.get("db.delete.title", "Delete Items"));
+                return;
+            }
+        }
+        outlineViewRefresh();
+        refreshAlbums();
+        infoFmt(String.format(LanguageManager.get("db.delete.done", "Removed %d selected row(s)."), selected.size()),
+            LanguageManager.get("db.delete.title", "Delete Items"));
     }
 
     /**
@@ -8671,6 +11356,28 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction) viewXML:(id) sender (18391行目)
      */
     public void viewXML(Object sender) {
+        String filePath = null;
+        DCMView activeView = getActiveDCMViewForEdit();
+        if (activeView != null && activeView.getCurDCM() != null && activeView.getCurDCM().getPath() != null) {
+            filePath = activeView.getCurDCM().getPath().toString();
+        }
+        if (filePath == null) {
+            Object selected = getSelectedItem();
+            if (selected instanceof com.oculus.jj.model.DicomImage) {
+                filePath = ((com.oculus.jj.model.DicomImage) selected).completePath();
+            } else if (selected instanceof com.oculus.jj.model.DicomSeries) {
+                List<com.oculus.jj.model.DicomImage> images = ((com.oculus.jj.model.DicomSeries) selected).sortedImages();
+                if (!images.isEmpty()) filePath = images.get(0).completePath();
+            }
+        }
+        if (filePath == null || filePath.trim().isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    LanguageManager.get("meta.nofile", "No DICOM file selected."),
+                    LanguageManager.get("meta.title", "DICOM Meta-Data"), JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        DicomMetadataDialog dialog = new DicomMetadataDialog(this, filePath);
+        dialog.setVisible(true);
     }
 
     /**
@@ -8695,10 +11402,114 @@ public class BrowserController extends JFrame {
     }
 
     /**
+     * デフォルトアルバムの作成
+     * HOROS-20240407準拠: BrowserController.m:1379 defaultAlbums: → [self.database addDefaultAlbums]
+     * 簡易実装: 「Favorites」/「Recently Used」などのプレフィックス付きアルバムを作成し、
+     * database（DicomDatabase）に追加してUIをリフレッシュする。
+     */
+    public void createDefaultAlbums() {
+        DicomDatabase db = DicomDatabase.activeLocalDatabase();
+        if (db == null) {
+            infoFmt(LanguageManager.get("db.default_albums.no_db", "No active database."),
+                    LanguageManager.get("db.default_albums.title", "Create Default Albums"));
+            return;
+        }
+        String[] defaults = { "Favorites", "Recently Used", "Screen Captures" };
+        int added = 0;
+        for (String name : defaults) {
+            // 重複防止: 同じ名前のアルバムが存在するか確認
+            boolean exists = false;
+            try {
+                if (db.getAlbums() != null) {
+                    for (com.oculus.jj.model.DicomAlbum a : db.getAlbums()) {
+                        if (a != null && name.equals(a.getName())) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                // ignore
+            }
+            if (!exists) {
+                try {
+                    db.addAlbum(new com.oculus.jj.model.DicomAlbum(name));
+                    added++;
+                } catch (Exception ex) {
+                    // 単一アルバムの失敗はスキップ
+                }
+            }
+        }
+        if (added > 0) {
+            db.save();
+            refreshAlbums();
+        }
+        infoFmt(String.format(LanguageManager.get("db.default_albums.done", "Created {0} default album(s)."), added),
+                LanguageManager.get("db.default_albums.title", "Create Default Albums"));
+    }
+
+    /**
+     * SQLインデックスの再構築
+     * HOROS-20240407準拠: BrowserController.m:2530 rebuildSQLFile:
+     * 確認ダイアログ → DicomDatabase.save() でデータベースを保存（=SQLインデックス再構築）
+     */
+    public void rebuildSQLIndexFile() {
+        DicomDatabase db = DicomDatabase.activeLocalDatabase();
+        if (db == null) {
+            infoFmt(LanguageManager.get("db.rebuild_sql.no_db", "No active database."),
+                    LanguageManager.get("db.rebuild_sql.title", "Rebuild SQL Index File"));
+            return;
+        }
+        int ans = JOptionPane.showConfirmDialog(this,
+                LanguageManager.get("db.rebuild_sql.confirm",
+                        "Are you sure you want to rebuild this database's SQL index? This operation can take several minutes."),
+                LanguageManager.get("db.rebuild_sql.title", "Rebuild SQL Index File"),
+                JOptionPane.YES_NO_OPTION, JOptionPane.QUESTION_MESSAGE);
+        if (ans != JOptionPane.YES_OPTION)
+            return;
+        boolean ok = db.save();
+        infoFmt(LanguageManager.get(ok ? "db.rebuild_sql.ok" : "db.rebuild_sql.fail",
+                ok ? "SQL index rebuilt successfully." : "SQL index rebuild failed."),
+                LanguageManager.get("db.rebuild_sql.title", "Rebuild SQL Index File"));
+    }
+
+    /**
+     * ページセットアップ
+     * HOROS-20240407準拠: MainMenu.xib 381行目 (Java Print Service API)
+     * javax.print.PageFormat + PrinterJob.printDialog を使用する。
+     */
+    public void showPageSetup() {
+        try {
+            java.awt.print.PrinterJob job = java.awt.print.PrinterJob.getPrinterJob();
+            job.printDialog();
+        } catch (Exception ex) {
+            infoFmt(String.format(LanguageManager.get("db.page_setup.error", "Page setup error: {0}"), ex.getMessage()),
+                    LanguageManager.get("db.page_setup.title", "Page Setup"));
+        }
+    }
+
+    /**
      * サムネイルを再構築
      * HOROS-20240407準拠: - (IBAction)rebuildThumbnails:(id)sender (9985行目)
+     * 全スライスのサムネイルを再生成する（DicomPix.thumbnailImage = null にリセット）。
      */
     public void rebuildThumbnails(Object sender) {
+        DCMView view = getActiveDCMViewForEdit();
+        if (view == null) {
+            infoFmt(LanguageManager.get("db.thumbnails.no_view", "No active viewer."),
+                    LanguageManager.get("db.thumbnails.title", "Rebuild Thumbnails"));
+            return;
+        }
+        int count = 0;
+        for (DicomPix pix : view.getDcmPixList()) {
+            if (pix != null) {
+                pix.invalidateThumbnail();
+                count++;
+            }
+        }
+        view.repaint();
+        infoFmt(String.format(LanguageManager.get("db.thumbnails.done", "Rebuilt {0} thumbnail(s)."), count),
+                LanguageManager.get("db.thumbnails.title", "Rebuild Thumbnails"));
     }
 
     /**
@@ -8706,6 +11517,25 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction)querySelectedStudy: (id)sender (18120行目)
      */
     public void querySelectedStudy(Object sender) {
+        Object selected = databaseOutline != null ? databaseOutline.getSelectedItem() : null;
+        com.oculus.jj.model.DicomStudy study = null;
+        if (selected instanceof com.oculus.jj.model.DicomStudy) {
+            study = (com.oculus.jj.model.DicomStudy) selected;
+        } else if (selected instanceof com.oculus.jj.model.DicomSeries) {
+            study = ((com.oculus.jj.model.DicomSeries) selected).getStudy();
+        }
+        if (study == null) {
+            infoFmt(LanguageManager.get("pacs.query.no_study", "Select a study or series first."),
+                    LanguageManager.get("net_title", "Network"));
+            return;
+        }
+        String patientID = study.getPatientID();
+        if (patientID == null || patientID.trim().isEmpty()) {
+            infoFmt(LanguageManager.get("pacs.query.no_patient_id", "The selected study has no Patient ID."),
+                    LanguageManager.get("net_title", "Network"));
+            return;
+        }
+        QueryController.getInstance().setSearchTextAndQuery(patientID.trim(), 1);
     }
 
     /**
@@ -8713,6 +11543,68 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: -(IBAction)retrieveSelectedPODStudies:(id) sender (9955行目)
      */
     public void retrieveSelectedPODStudies(Object sender) {
+        QueryController query = QueryController.getInstance();
+        if (query.retrieveSelectedResults(BrowserController.this)) return;
+
+        List<com.oculus.jj.model.DicomStudy> remoteStudies = new ArrayList<>();
+        if (databaseOutline != null) {
+            for (Object item : databaseOutline.getSelectedItems()) {
+                com.oculus.jj.model.DicomStudy study = null;
+                if (item instanceof com.oculus.jj.model.DicomStudy) study = (com.oculus.jj.model.DicomStudy) item;
+                else if (item instanceof com.oculus.jj.model.DicomSeries) study = ((com.oculus.jj.model.DicomSeries) item).getStudy();
+                if (study != null && study.isDistant()) remoteStudies.add(study);
+            }
+        }
+        if (remoteStudies.isEmpty()) {
+            infoFmt(LanguageManager.get("pacs.retrieve.no_selection",
+                    "Select results in Query/Retrieve or a stored remote study first."),
+                    LanguageManager.get("net_title", "Network"));
+            return;
+        }
+
+        List<com.oculus.jj.model.DicomNode> nodes = com.oculus.jj.model.DicomNodeManager.getInstance().getNodes();
+        new javax.swing.SwingWorker<Integer, Void>() {
+            private final List<String> failures = new ArrayList<>();
+
+            @Override
+            protected Integer doInBackground() {
+                int retrieved = 0;
+                for (com.oculus.jj.model.DicomStudy study : remoteStudies) {
+                    com.oculus.jj.model.DicomNode node = null;
+                    for (com.oculus.jj.model.DicomNode candidate : nodes) {
+                        if (candidate.getName() != null && candidate.getName().equals(study.getSourceNodeName())) {
+                            node = candidate;
+                            break;
+                        }
+                    }
+                    if (node == null) {
+                        failures.add(study.getName() + ": " + LanguageManager.get("pacs.retrieve.node_missing", "source node not found"));
+                        continue;
+                    }
+                    try {
+                        com.oculus.jj.model.DicomService.getInstance().move(node, study.getStudyInstanceUID());
+                        retrieved++;
+                    } catch (Exception ex) {
+                        failures.add(study.getName() + ": " + ex.getMessage());
+                    }
+                }
+                return retrieved;
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    int retrieved = get();
+                    if (databaseOutline != null) databaseOutline.reloadData();
+                    refreshDatabase(null);
+                    String message = String.format(LanguageManager.get("pacs.retrieve.done", "Retrieved %d study/studies."), retrieved);
+                    if (!failures.isEmpty()) message += "\n" + String.join("\n", failures);
+                    infoFmt(message, LanguageManager.get("net_title", "Network"));
+                } catch (Exception ex) {
+                    infoFmt(String.valueOf(ex.getMessage()), LanguageManager.get("pacs.retrieve.failed", "Retrieve failed"));
+                }
+            }
+        }.execute();
     }
 
     /**
@@ -8721,6 +11613,7 @@ public class BrowserController extends JFrame {
      * (4721行目)
      */
     public void refreshPACSOnDemandResults(Object sender) {
+        QueryController.getInstance().refreshOnDemandResults(BrowserController.this);
     }
 
     /**
@@ -8737,11 +11630,11 @@ public class BrowserController extends JFrame {
 
     /**
      * DICOMをプリント (HOROS: printDICOM:).
-     * HOROS の print:（ページ設定ダイアログ）と同様に、選択モードと From/To の
-     * スライダーとテキストを双方向同期させ、選択スライスをページ単位で出力する。
+     * 設定済みの DICOM Printer が存在する場合は DICOM Print Management (Basic Grayscale Print)
+     * で送信し、未設定の場合はメッセージを表示して通常のプリントダイアログまたは設定を案内する。
      */
     public void printDICOM(Object sender) {
-        showPrintDialog();
+        showPrintDialog(true);
     }
 
     /**
@@ -8753,11 +11646,24 @@ public class BrowserController extends JFrame {
      * 出力は Swing PrinterJob（プリンタまたはOSの「PDFとして保存」）でページ単位の画像をレンダリングする。
      */
     public void showPrintDialog() {
+        showPrintDialog(false);
+    }
+
+    public void showPrintDialog(boolean dicomPrintMode) {
         DCMView targetView = getActiveDCMViewForEdit();
         if (targetView == null) {
             JOptionPane.showMessageDialog(this,
                     LanguageManager.get("browser.print.noActiveView", "No active image view for printing"),
                     "Print", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        final com.oculus.jj.model.DicomNode dicomPrinter = dicomPrintMode
+                ? com.oculus.jj.model.DicomService.resolveConfiguredDicomPrinter() : null;
+        if (dicomPrintMode && dicomPrinter == null) {
+            JOptionPane.showMessageDialog(this,
+                    LanguageManager.get("browser.print.noDicomPrinter",
+                            "No DICOM printer is configured in Preferences > DICOM Print."),
+                    "DICOM Print", JOptionPane.WARNING_MESSAGE);
             return;
         }
         java.util.List<com.oculus.jj.model.DicomPix> pixList = targetView.getDcmPixList();
@@ -8901,11 +11807,41 @@ public class BrowserController extends JFrame {
                 catch (Exception ex) { pages[k] = null; okAll = false; }
             }
             int valid = 0;
-            for (java.awt.image.BufferedImage b : pages) if (b != null) valid++;
+            java.util.List<java.awt.image.BufferedImage> validPages = new java.util.ArrayList<>();
+            for (java.awt.image.BufferedImage b : pages) {
+                if (b != null) {
+                    valid++;
+                    validPages.add(b);
+                }
+            }
             if (valid == 0) {
                 JOptionPane.showMessageDialog(dialog,
                         LanguageManager.get("browser.print.renderFailed", "Failed to render the selected slices"),
                         "Print", JOptionPane.ERROR_MESSAGE);
+                return;
+            }
+
+            if (dicomPrintMode && dicomPrinter != null) {
+                java.awt.Window viewerWin = javax.swing.SwingUtilities.getWindowAncestor(targetView);
+                java.awt.Dimension origSize = viewerWin != null ? viewerWin.getSize() : null;
+                if (viewerWin != null && com.oculus.jj.config.AppPreferences.getBool("dicomPrint.autoResizeWindow", true)) {
+                    int side = Math.min(origSize.width, origSize.height);
+                    if (side > 0) viewerWin.setSize(side, side);
+                }
+                try {
+                    com.oculus.jj.model.DicomService.getInstance().printDICOMImages(dicomPrinter, validPages);
+                } catch (Exception ex) {
+                    JOptionPane.showMessageDialog(dialog,
+                            LanguageManager.get("browser.print.jobFailed", "Print job failed: ") + ex.getMessage(),
+                            "DICOM Print", JOptionPane.ERROR_MESSAGE);
+                    return;
+                } finally {
+                    if (viewerWin != null && origSize != null
+                            && com.oculus.jj.config.AppPreferences.getBool("dicomPrint.autoResizeWindow", true)) {
+                        viewerWin.setSize(origSize);
+                    }
+                }
+                dialog.dispose();
                 return;
             }
 
@@ -9061,6 +11997,206 @@ public class BrowserController extends JFrame {
         }
     }
 
+    // ========================================================================
+    // HOROS-20240407 Subtraction (XA造影CT向け)
+    // 参照: ViewerController.m:
+    //   subCtrlOnOff: 9827  - トグル。ON時 各フレーム = フレーム - マスク
+    //   subCtrlNewMask: 9875 - 現在フレームをマスクに設定し引算を有効化
+    //   subCtrlOffset: 9910 - 8方向1pxシフトでマスクをずらして再引算
+    //   subCtrlSliders: 10136 - Contrast/Brightness (WL/WW 調整)
+    //   subSumSlider: 10173 - Sum 調整 (fusion stack 対応)
+    //   subSharpen: 10211 - "Sharpen 5x5" カーネル適用
+    // ========================================================================
+
+    /**
+     * Subtract トグル (HOROS: subCtrlOnOff: tag=0)
+     * ON : 現在フレームをマスクから引算 → WL=128/WW=256 で表示
+     * OFF: バックアップから元に戻す → WL/WW リセット
+     */
+    public void subCtrlOnOff(int tag) {
+        DCMView view = activeDCMView();
+        if (view == null || view.getCurDCM() == null) {
+            info("roi.msg.no_rois", "No active image view.");
+            return;
+        }
+        List<DicomPix> pixList = view.getDcmPixList();
+        if (pixList == null || pixList.isEmpty())
+            return;
+
+        boolean turningOn = !subCtrlOnOffItem.isSelected();
+        subCtrlOnOffItem.setSelected(turningOn);
+
+        if (turningOn) {
+            if (subCtrlMaskIndex < 0) {
+                // マスク未設定: 最初のスライスをマスクに自動設定
+                subCtrlNewMask(null);
+                return;
+            }
+            int cur = view.getCurImage();
+            DicomPix maskPix = pixList.get(subCtrlMaskIndex);
+            if (maskPix == null)
+                return;
+            for (DicomPix pix : pixList) {
+                if (pix == null)
+                    continue;
+                pix.getOriginalShortData(); // バックアップ取得
+                pix.setSubtractionEnabled(true);
+                pix.subtractWithMask(maskPix, subCtrlOffsetX, subCtrlOffsetY);
+            }
+            // HOROS: [imageView setWLWW:128 :256]
+            DicomPix curPix = pixList.get(Math.min(cur, pixList.size() - 1));
+            if (curPix != null)
+                curPix.setWindowLevelWidth(128, 256);
+        } else {
+            for (DicomPix pix : pixList) {
+                if (pix == null)
+                    continue;
+                pix.setSubtractionEnabled(false);
+                pix.restoreOriginalShortData();
+            }
+            // HOROS: [imageView setWLWW:0 :0] (自動再計算)
+            int cur = view.getCurImage();
+            DicomPix curPix = pixList.get(Math.min(cur, pixList.size() - 1));
+            if (curPix != null)
+                curPix.setWindowLevelWidth(0, 0);
+        }
+        view.repaint();
+    }
+
+    /**
+     * New Mask (HOROS: subCtrlNewMask:)
+     * 現在フレームをマスクとして設定し、引算を有効化する。
+     */
+    public void subCtrlNewMask(Object sender) {
+        DCMView view = activeDCMView();
+        if (view == null)
+            return;
+        List<DicomPix> pixList = view.getDcmPixList();
+        if (pixList == null || pixList.isEmpty())
+            return;
+        subCtrlMaskIndex = view.getCurImage(); // 0-based
+        // 引算を有効化
+        if (!subCtrlOnOffItem.isSelected()) {
+            subCtrlOnOff(0);
+        }
+    }
+
+    /**
+     * 8方向1pxシフト (HOROS: subCtrlOffset:)
+     * tag: 1=SW 2=S 3=SE 4=W 5=None 6=E 7=NE 8=N 9=NW
+     */
+    public void subCtrlOffset(int tag) {
+        DCMView view = activeDCMView();
+        if (view == null || !subCtrlOnOffItem.isSelected())
+            return;
+        switch (tag) {
+            case 1: subCtrlOffsetX--; subCtrlOffsetY--; break; // SW
+            case 2: subCtrlOffsetY--; break; // S
+            case 3: subCtrlOffsetX++; subCtrlOffsetY--; break; // SE
+            case 4: subCtrlOffsetX--; break; // W
+            case 5: subCtrlOffsetX = 0; subCtrlOffsetY = 0; break; // None
+            case 6: subCtrlOffsetX++; break; // E
+            case 7: subCtrlOffsetX++; subCtrlOffsetY++; break; // NE
+            case 8: subCtrlOffsetY++; break; // N
+            case 9: subCtrlOffsetX--; subCtrlOffsetY++; break; // NW
+        }
+        // HOROS: 範囲 -30..30 にクランプ
+        subCtrlOffsetX = Math.max(-30, Math.min(30, subCtrlOffsetX));
+        subCtrlOffsetY = Math.max(-30, Math.min(30, subCtrlOffsetY));
+
+        List<DicomPix> pixList = view.getDcmPixList();
+        if (pixList == null || pixList.isEmpty())
+            return;
+        if (subCtrlMaskIndex < 0)
+            return;
+        DicomPix maskPix = pixList.get(Math.min(subCtrlMaskIndex, pixList.size() - 1));
+        if (maskPix == null)
+            return;
+        // バックアップから再引算（offset分を反映）
+        for (DicomPix pix : pixList) {
+            if (pix == null)
+                continue;
+            pix.restoreOriginalShortData();
+            pix.subtractWithMask(maskPix, subCtrlOffsetX, subCtrlOffsetY);
+        }
+        view.repaint();
+    }
+
+    /**
+     * Contrast / Brightness 調整 (HOROS: subCtrlSliders:)
+     * tag: 37=Contrast Down 38=Contrast Default 39=Contrast Up
+     *      34=Brightness Down 35=Brightness Default 36=Brightness Up
+     * HOROS: Contrast=WL, Brightness=WW (Gamma/Zero スライダーは未対応)
+     */
+    public void subCtrlSliders(int tag) {
+        DCMView view = activeDCMView();
+        if (view == null || view.getCurDCM() == null || !subCtrlOnOffItem.isSelected())
+            return;
+        DicomPix pix = view.getCurDCM();
+        float cwl = pix.getWindowLevel();
+        float cww = pix.getWindowWidth();
+        switch (tag) {
+            case 37: cwl = cwl - 5; break;
+            case 38: cwl = 128; break;
+            case 39: cwl = cwl + 5; break;
+            case 34: cww = cww - 5; break;
+            case 35: cww = 256; break;
+            case 36: cww = cww + 5; break;
+        }
+        pix.setWindowLevelWidth(cwl, cww);
+        view.repaint();
+    }
+
+    /**
+     * Sum 調整 (HOROS: subSumSlider:)
+     * tag: 31=Sum Less 32=No Sum 33=Sum More
+     * HOROS: fusion stack 用。ここでは1..10を保持し、将来setFusionに配線。
+     */
+    public void subSumSlider(int tag) {
+        switch (tag) {
+            case 31: subCtrlSum = Math.max(1, subCtrlSum - 1); break;
+            case 32: subCtrlSum = 1; break;
+            case 33: subCtrlSum = Math.min(10, subCtrlSum + 1); break;
+        }
+        // 現状: subCtrlSum は状態保持のみ。fusion stack 実装時に使用。
+    }
+
+    /**
+     * Sharpen トグル (HOROS: subSharpen: tag=30)
+     * ON : "Sharpen 5x5" カーネルを全スライスの引算結果に適用
+     * OFF: バックアップから元に戻す
+     */
+    public void subSharpen(int tag) {
+        DCMView view = activeDCMView();
+        if (view == null)
+            return;
+        subCtrlSharpenOn = !subCtrlSharpenOn;
+        if (subSharpenItem != null)
+            subSharpenItem.setSelected(subCtrlSharpenOn);
+        List<DicomPix> pixList = view.getDcmPixList();
+        if (pixList == null || pixList.isEmpty())
+            return;
+        if (subCtrlSharpenOn) {
+            for (DicomPix pix : pixList) {
+                if (pix != null)
+                    pix.applySharpen5x5();
+            }
+        } else {
+            // OFF: 引算OFF時のバックアップに復元（引算がONなら引算も再適用）
+            for (DicomPix pix : pixList) {
+                if (pix == null)
+                    continue;
+                pix.restoreOriginalShortData();
+                if (subCtrlOnOffItem.isSelected() && subCtrlMaskIndex >= 0) {
+                    DicomPix maskPix = pixList.get(Math.min(subCtrlMaskIndex, pixList.size() - 1));
+                    if (maskPix != null)
+                        pix.subtractWithMask(maskPix, subCtrlOffsetX, subCtrlOffsetY);
+                }
+            }
+        }
+        view.repaint();
+    }
+
     // --- Resample (HOROS: ViewerController.m resampleDataFromPixArray, blending sheet tag 11) ---
 
     /**
@@ -9086,7 +12222,7 @@ public class BrowserController extends JFrame {
         javax.swing.JLabel label = new javax.swing.JLabel(
                 LanguageManager.get("resample.help",
                         "Resample by factor (NEW = OLD / factor).\n"
-                        + "Default 2.0 (HOROS drag-blend default): pixels halved, spacing doubled.\n"
+                        + "Default 2.0: pixels halved, spacing doubled.\n"
                         + "Higher factor = coarser pixels, larger field-of-view per pixel."));
         panel.add(label);
 
@@ -9546,6 +12682,7 @@ public class BrowserController extends JFrame {
                 MenuResourceLoader.getString("convolution.add"));
         add.addActionListener(e -> showConvolutionDialog());
         convolutionMenu.add(add);
+        tagChildMenuItems(convolutionMenu, "applyConvolution");
     }
 
     /**
@@ -10434,11 +13571,14 @@ public class BrowserController extends JFrame {
                 LanguageManager.get("suv.window.title", "SUV Conversion"), true);
 
         final javax.swing.JTextField weightField = new javax.swing.JTextField(
-                String.valueOf(pix.getPatientsWeight()), 12);
+            String.valueOf(pix.getPatientsWeight() > 0 ? pix.getPatientsWeight() :
+                com.oculus.jj.config.AppPreferences.getSUVPatientsWeight()), 12);
         final javax.swing.JTextField doseField = new javax.swing.JTextField(
-                String.valueOf(pix.getRadionuclideTotalDose()), 12);
+            String.valueOf(pix.getRadionuclideTotalDose() > 0 ? pix.getRadionuclideTotalDose() / 1_000_000.0f :
+                com.oculus.jj.config.AppPreferences.getSUVRadionuclideTotalDose()), 12);
         final javax.swing.JTextField halflifeField = new javax.swing.JTextField(
-                String.valueOf(pix.getHalfLife()), 12);
+            String.valueOf(pix.getHalfLife() > 0 ? pix.getHalfLife() / 60.0f :
+                com.oculus.jj.config.AppPreferences.getSUVRadionuclideHalfLife()), 12);
 
         javax.swing.JPanel form = new javax.swing.JPanel();
         form.setLayout(new java.awt.GridBagLayout());
@@ -10475,9 +13615,9 @@ public class BrowserController extends JFrame {
                 float w = Float.parseFloat(weightField.getText().trim());
                 float d = Float.parseFloat(doseField.getText().trim());
                 float h = Float.parseFloat(halflifeField.getText().trim());
-                if (w < 0) throw new NumberFormatException("weight");
+                if (w <= 0) throw new NumberFormatException("weight");
                 if (d <= 0) throw new NumberFormatException("dose");
-                if (h < 0) throw new NumberFormatException("halflife");
+                if (h <= 0) throw new NumberFormatException("halflife");
                 values.add(new float[]{w, d, h});
                 dlg.dispose();
             } catch (NumberFormatException ex) {
@@ -10508,7 +13648,13 @@ public class BrowserController extends JFrame {
             com.oculus.jj.config.AppPreferences.setSUVRadionuclideHalfLife(v[2]);
             DicomPix cur = view.getCurDCM();
             if (cur != null) {
-                cur.setWindowLevelWidth(cur.getSavedWL(), cur.getSavedWW());
+                cur.setSUVConversionParameters(v[0], v[1] * 1_000_000.0f, v[2] * 60.0f);
+                boolean converted = cur.setSUVConverted(!cur.isSUVConverted());
+                if (!converted) {
+                    JOptionPane.showMessageDialog(this,
+                            LanguageManager.get("suv.error.time", "SUV conversion requires BQML units and valid acquisition/injection times."),
+                            LanguageManager.get("suv.error.title", "SUV Error"), JOptionPane.ERROR_MESSAGE);
+                }
             }
             view.repaint();
         }
@@ -11371,20 +14517,302 @@ public class BrowserController extends JFrame {
         }
     }
 
-    /**
+        /**
      * 内視鏡ビューア
      * HOROS-20240407準拠: - (IBAction) endoscopyViewer: (id) sender
      */
     public void endoscopyViewer(Object sender) {
+        List<ViewerController> viewers = ViewerController.getDisplayedViewers();
+        if (!viewers.isEmpty()) {
+            ViewerController active = viewers.get(viewers.size() - 1);
+            Viewer3DController.openEndoscopy(active);
+            updateForViewType(MainMenuBar.ViewType.VIEWER_3D);
+        } else {
+            JOptionPane.showMessageDialog(this, LanguageManager.get("msg_3d_need_viewer",
+                    "Please open a 2D Viewer first."));
+        }
+    }
+
+    // ================= 3D Viewer メニュー (HOROS-20240407準拠: 追加項目) =================
+    // 上記メニューに追加した 方向ビュー / FlyThru / Curved Path / Scissor Editing / 3Dプリセット
+    // のハンドラ。未実装機能は「プレースホルダ」として整えて後から実装できる形にする。
+
+    /** 方向ビューの適用 (HOROS: coView:/saView:/saViewOpposite:/axView: のJava相当) */
+    private void openOrientationView(Viewer3DController.OrientationView v) {
+        Viewer3DController active = Viewer3DController.getActiveInstance();
+        if (active == null) {
+            JOptionPane.showMessageDialog(this, LanguageManager.get("msg_3d_need_viewer",
+                    "Please open a 3D Viewer first."));
+            return;
+        }
+        active.setOrientationView(v);
+        active.toFront();
+        active.requestFocus();
+    }
+
+    /**
+     * FlyThruポイントの追加 / 削除 / パスリセット (HOROS: flyThruButtonMenu:)
+     * 現状はプレースホルダ: 実装後にこの分岐を伸ばす。
+     */
+    private void flyThruButtonMenu(int op) {
+        Viewer3DController active = Viewer3DController.getActiveInstance();
+        if (active == null) {
+            JOptionPane.showMessageDialog(this, LanguageManager.get("msg_3d_need_viewer",
+                    "Please open a 3D Viewer first."));
+            return;
+        }
+        JOptionPane.showMessageDialog(this, LanguageManager.get("msg_3d_not_implemented",
+                "Not yet implemented in this port."),
+                LanguageManager.get("menu_viewer_3d_flythru_add", "Add FlyThru Point"),
+                JOptionPane.INFORMATION_MESSAGE);
+    }
+
+    /** ビジェーパスのファイル読み込み (HOROS: loadBezierPath:) — プレースホルダ */
+    private void loadBezierPath(Object sender) {
+        JOptionPane.showMessageDialog(this, LanguageManager.get("msg_3d_not_implemented",
+                "Not yet implemented in this port."),
+                LanguageManager.get("menu_viewer_3d_curved_path_load", "Load from file..."),
+                JOptionPane.INFORMATION_MESSAGE);
+    }
+
+    /** ビジェーパスのファイル保存 (HOROS: saveBezierPath:) — プレースホルダ */
+    private void saveBezierPath(Object sender) {
+        JOptionPane.showMessageDialog(this, LanguageManager.get("msg_3d_not_implemented",
+                "Not yet implemented in this port."),
+                LanguageManager.get("menu_viewer_3d_curved_path_save", "Save to file..."),
+                JOptionPane.INFORMATION_MESSAGE);
+    }
+
+    /** シザー状態の保存 / 読み込み / 削除 (HOROS: scissorStateButtons:) — プレースホルダ */
+    private void scissorStateButtons(int op) {
+        String title = (op == 0)
+                ? LanguageManager.get("menu_viewer_3d_scissor_save", "Save")
+                : (op == 1)
+                        ? LanguageManager.get("menu_viewer_3d_scissor_load", "Load")
+                        : LanguageManager.get("menu_viewer_3d_scissor_delete", "Delete");
+        JOptionPane.showMessageDialog(this, LanguageManager.get("msg_3d_not_implemented",
+                "Not yet implemented in this port."), title, JOptionPane.INFORMATION_MESSAGE);
+    }
+
+    /**
+     * 3Dプリセットの保存 (HOROS: save3DSettings:)。
+     * 現在アクティブな3D Viewer の状態を JSON として ~/.oculusjj/3d_presets/ に保存する。
+     */
+    private void save3DSettings(Object sender) {
+        Viewer3DController active = Viewer3DController.getActiveInstance();
+        if (active == null) {
+            JOptionPane.showMessageDialog(this, LanguageManager.get("msg_3d_need_viewer",
+                    "Please open a 3D Viewer first."));
+            return;
+        }
+        String name = JOptionPane.showInputDialog(this,
+                LanguageManager.get("menu_viewer_3d_preset_save", "Save Current State as 3D Preset..."),
+                "My 3D Preset");
+        if (name == null || name.trim().isEmpty())
+            return;
+        try {
+            java.io.File dir = new java.io.File(
+                    System.getProperty("user.home"), ".oculusjj/3d_presets");
+            dir.mkdirs();
+            String safe = name.replaceAll("[^A-Za-z0-9_\\-\\u3040-\\u30ff\\u4e00-\\u9fff]", "_");
+            java.io.File out = new java.io.File(dir, safe + ".json");
+            com.fasterxml.jackson.databind.ObjectMapper m = new com.fasterxml.jackson.databind.ObjectMapper();
+            m.writerWithDefaultPrettyPrinter().writeValue(out, active.captureState());
+            JOptionPane.showMessageDialog(this,
+                    LanguageManager.get("msg_3d_preset_saved_to", "Saved 3D preset to:") + "\n" + out,
+                    LanguageManager.get("menu_viewer_3d_preset_save", "Save Current State as 3D Preset..."),
+                    JOptionPane.INFORMATION_MESSAGE);
+        } catch (Exception ex) {
+            ex.printStackTrace();
+            JOptionPane.showMessageDialog(this,
+                    LanguageManager.get("msg_3d_not_implemented", "Not yet implemented in this port.")
+                            + "\n" + ex.getMessage(),
+                    LanguageManager.get("menu_viewer_3d_preset_save", "Save Current State as 3D Preset..."),
+                    JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    /**
+     * 3Dプリセットの読み込み (HOROS: load3DSettings:)。
+     * ~/.oculusjj/3d_presets/ 配下のJSON一覧を表示し、選択されたプリセットを適用する。
+     */
+    private void load3DSettings(Object sender) {
+        Viewer3DController active = Viewer3DController.getActiveInstance();
+        if (active == null) {
+            JOptionPane.showMessageDialog(this, LanguageManager.get("msg_3d_need_viewer",
+                    "Please open a 3D Viewer first."));
+            return;
+        }
+        java.io.File dir = new java.io.File(System.getProperty("user.home"), ".oculusjj/3d_presets");
+        java.io.File[] files = (dir.isDirectory()) ? dir.listFiles((d, n) -> n.toLowerCase().endsWith(".json")) : null;
+        if (files == null || files.length == 0) {
+            JOptionPane.showMessageDialog(this, LanguageManager.get("msg_3d_no_presets",
+                    "No saved 3D presets were found."),
+                    LanguageManager.get("menu_viewer_3d_preset_select", "Select 3D Preset..."),
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        java.util.Arrays.sort(files, java.util.Comparator.comparing(java.io.File::getName));
+        String[] names = new String[files.length];
+        for (int i = 0; i < files.length; i++)
+            names[i] = files[i].getName();
+        int idx = JOptionPane.showOptionDialog(this,
+                LanguageManager.get("menu_viewer_3d_preset_select", "Select 3D Preset..."),
+                LanguageManager.get("menu_viewer_3d_preset_select", "Select 3D Preset..."),
+                JOptionPane.YES_NO_OPTION, JOptionPane.PLAIN_MESSAGE, null, names, names[0]);
+        if (idx < 0 || idx >= files.length)
+            return;
+        try {
+            com.fasterxml.jackson.databind.ObjectMapper m = new com.fasterxml.jackson.databind.ObjectMapper();
+            com.fasterxml.jackson.databind.JsonNode node = m.readTree(files[idx]);
+            if (node.has("windowLevel") && node.has("windowWidth")) {
+                float wl = (float) node.get("windowLevel").asDouble();
+                float ww = (float) node.get("windowWidth").asDouble();
+                active.updateWindow(wl, ww);
+            }
+            JOptionPane.showMessageDialog(this,
+                    LanguageManager.get("msg_3d_preset_loaded_from", "Loaded 3D preset from:") + "\n" + files[idx],
+                    LanguageManager.get("menu_viewer_3d_preset_select", "Select 3D Preset..."),
+                    JOptionPane.INFORMATION_MESSAGE);
+        } catch (Exception ex) {
+            ex.printStackTrace();
+            JOptionPane.showMessageDialog(this,
+                    LanguageManager.get("msg_3d_not_implemented", "Not yet implemented in this port.")
+                            + "\n" + ex.getMessage(),
+                    LanguageManager.get("menu_viewer_3d_preset_select", "Select 3D Preset..."),
+                    JOptionPane.ERROR_MESSAGE);
+        }
     }
 
     // ========== ROIメニューアクションメソッド ==========
+
+    /** アクティブな2Dビュー (null=なし) */
+    private DCMView activeDCMView() {
+        return getActiveDCMViewForEdit();
+    }
+
+    /** アクティブシリーズの全ROI（DicomPix単位で集約） */
+    private java.util.List<com.oculus.jj.model.ROI> seriesROIs() {
+        java.util.List<com.oculus.jj.model.ROI> out = new java.util.ArrayList<>();
+        DCMView view = activeDCMView();
+        if (view == null)
+            return out;
+        java.util.Set<com.oculus.jj.model.ROI> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (DicomPix pix : view.getDcmPixList()) {
+            if (pix == null)
+                continue;
+            for (com.oculus.jj.model.ROI roi : pix.getROIs()) {
+                if (roi != null && seen.add(roi))
+                    out.add(roi);
+            }
+        }
+        return out;
+    }
+
+    /** 現在選択中/複数選択されたROI */
+    private java.util.List<com.oculus.jj.model.ROI> selectedROIs() {
+        java.util.List<com.oculus.jj.model.ROI> out = new java.util.ArrayList<>();
+        DCMView view = activeDCMView();
+        if (view == null)
+            return out;
+        if (view.getSelectedRoi() != null)
+            out.add(view.getSelectedRoi());
+        for (com.oculus.jj.model.ROI roi : seriesROIs()) {
+            if (roi != view.getSelectedRoi() && roi.isSelected())
+                out.add(roi);
+        }
+        return out;
+    }
+
+    /** 選択状態を有するROI（複数選択）の数を返す */
+    private int multiSelectedCount() {
+        int n = 0;
+        for (com.oculus.jj.model.ROI roi : seriesROIs())
+            if (roi.isSelected())
+                n++;
+        DCMView v = activeDCMView();
+        if (v != null && v.getSelectedRoi() != null && !v.getSelectedRoi().isSelected())
+            n++;
+        return n;
+    }
+
+    private void info(String key, String def) {
+        JOptionPane.showMessageDialog(this, LanguageManager.get(key, def));
+    }
+
+    private void infoFmt(String text, String title) {
+        JOptionPane.showMessageDialog(this, text, title, JOptionPane.INFORMATION_MESSAGE);
+    }
 
     /**
      * ROIをファイルから読み込み
      * HOROS-20240407準拠: - (IBAction) roiLoadFromFiles: (id) sender
      */
     public void roiLoadFromFiles(Object sender) {
+        DCMView view = activeDCMView();
+        if (view == null || view.getCurDCM() == null) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        JFileChooser fc = new JFileChooser();
+        fc.setMultiSelectionEnabled(true);
+        if (fc.showOpenDialog(this) != JFileChooser.APPROVE_OPTION)
+            return;
+        java.io.File[] files = fc.getSelectedFiles();
+        com.fasterxml.jackson.databind.ObjectMapper m = new com.fasterxml.jackson.databind.ObjectMapper();
+        int loaded = 0;
+        for (java.io.File f : files) {
+            try {
+                com.fasterxml.jackson.databind.JsonNode root = m.readTree(f);
+                com.fasterxml.jackson.databind.JsonNode rois = root.get("rois");
+                if (rois == null)
+                    continue;
+                for (com.fasterxml.jackson.databind.JsonNode r : rois) {
+                    com.oculus.jj.model.ROI roi = buildROIFromJson(r, view.getCurDCM(), view);
+                    if (roi != null) {
+                        view.getCurDCM().getROIs().add(roi);
+                        loaded++;
+                    }
+                }
+            } catch (Exception ex) {
+                ex.printStackTrace();
+            }
+        }
+        view.repaint();
+        infoFmt(String.format(LanguageManager.get("roi.msg.selected", "Selected ROIs: {0}"), loaded + " (loaded)"),
+                LanguageManager.get("menu_roi_import", "Import ROI(s)..."));
+    }
+
+    private com.oculus.jj.model.ROI buildROIFromJson(com.fasterxml.jackson.databind.JsonNode r, DicomPix pix, DCMView view) {
+        DCMView.ToolMode type = DCMView.ToolMode.tCPolygon;
+        String t = r.path("type").asText("");
+        for (DCMView.ToolMode tm : DCMView.ToolMode.values()) {
+            if (tm.name().equals(t)) {
+                type = tm;
+                break;
+            }
+        }
+        com.oculus.jj.model.ROI roi = new com.oculus.jj.model.ROI(type,
+                (float) pix.getPixelSpacingX(), (float) pix.getPixelSpacingY(),
+                new java.awt.geom.Point2D.Float(0f, 0f));
+        roi.setName(r.path("name").asText(com.oculus.jj.config.AppPreferences.getRoiDefaultName()));
+        roi.setComments(r.path("comments").asText(""));
+        roi.setColor(java.awt.Color.decode(r.path("color").asText("#FFAA00")));
+        roi.setLocked(r.path("locked").asBoolean(false));
+        roi.setSelectable(r.path("selectable").asBoolean(true));
+        roi.setThickness((float) r.path("thickness").asDouble(1.0));
+        com.fasterxml.jackson.databind.JsonNode pts = r.path("points");
+        java.util.List<java.awt.geom.Point2D.Float> list = new java.util.ArrayList<>();
+        if (pts.isArray()) {
+            for (com.fasterxml.jackson.databind.JsonNode p : pts) {
+                list.add(new java.awt.geom.Point2D.Float((float) p.path("x").asDouble(), (float) p.path("y").asDouble()));
+            }
+        }
+        roi.setPoints(list);
+        roi.setSourcePix(pix);
+        roi.setParentView(view);
+        roi.setSOPInstanceUID(pix.getSOPInstanceUID());
+        return roi;
     }
 
     /**
@@ -11392,6 +14820,12 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction) roiSaveSelected: (id) sender
      */
     public void roiSaveSelected(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI is selected.");
+            return;
+        }
+        saveROIsToFile(rois);
     }
 
     /**
@@ -11399,6 +14833,60 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction) roiSaveSeries: (id) sender
      */
     public void roiSaveSeries(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> rois = seriesROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        saveROIsToFile(rois);
+    }
+
+    private void saveROIsToFile(java.util.List<com.oculus.jj.model.ROI> rois) {
+        DCMView view = activeDCMView();
+        JFileChooser fc = new JFileChooser();
+        if (view != null && view.getCurDCM() != null) {
+            fc.setSelectedFile(new java.io.File("ROIs_" + view.getCurDCM().getSOPInstanceUID() + ".json"));
+        }
+        if (fc.showSaveDialog(this) != JFileChooser.APPROVE_OPTION)
+            return;
+        java.io.File out = fc.getSelectedFile();
+        if (!out.getName().toLowerCase().endsWith(".json"))
+            out = new java.io.File(out.getAbsolutePath() + ".json");
+        try {
+            com.fasterxml.jackson.databind.ObjectMapper m = new com.fasterxml.jackson.databind.ObjectMapper();
+            com.fasterxml.jackson.databind.node.ArrayNode arr = m.createArrayNode();
+            for (com.oculus.jj.model.ROI roi : rois) {
+                com.fasterxml.jackson.databind.node.ObjectNode o = m.createObjectNode();
+                o.put("type", roi.getType() != null ? roi.getType().name() : "tCPolygon");
+                o.put("name", roi.getName() != null ? roi.getName() : "");
+                o.put("comments", roi.getComments() != null ? roi.getComments() : "");
+                o.put("color", "#" + Integer.toHexString(roi.getColor().getRGB()));
+                o.put("locked", roi.isLocked());
+                o.put("selectable", roi.isSelectable());
+                o.put("thickness", roi.getThickness());
+                o.put("sopInstanceUID", roi.getSOPInstanceUID() != null ? roi.getSOPInstanceUID() : "");
+                com.fasterxml.jackson.databind.node.ArrayNode pts = m.createArrayNode();
+                for (java.awt.geom.Point2D.Float p : roi.getPoints()) {
+                    com.fasterxml.jackson.databind.node.ObjectNode p2 = m.createObjectNode();
+                    p2.put("x", p.x);
+                    p2.put("y", p.y);
+                    pts.add(p2);
+                }
+                o.set("points", pts);
+                arr.add(o);
+            }
+            com.fasterxml.jackson.databind.node.ObjectNode root = m.createObjectNode();
+            root.put("sopInstanceUID", view != null && view.getCurDCM() != null ? view.getCurDCM().getSOPInstanceUID() : "");
+            root.set("rois", arr);
+            m.writerWithDefaultPrettyPrinter().writeValue(out, root);
+            infoFmt(LanguageManager.get("roi.msg.saved", "Saved ROI(s) to:") + "\n" + out,
+                    LanguageManager.get("menu_roi_save_selected", "Save Selected ROI(s)..."));
+        } catch (Exception ex) {
+            ex.printStackTrace();
+            JOptionPane.showMessageDialog(this, ex.getMessage(),
+                    LanguageManager.get("menu_roi_save_selected", "Save Selected ROI(s)..."),
+                    JOptionPane.ERROR_MESSAGE);
+        }
     }
 
     /**
@@ -11406,6 +14894,20 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction) roiDeleteAll: (id) sender
      */
     public void roiDeleteAll(Object sender) {
+        DCMView view = activeDCMView();
+        if (view == null)
+            return;
+        int total = 0;
+        for (DicomPix pix : view.getDcmPixList()) {
+            if (pix != null) {
+                total += pix.getROIs().size();
+                pix.getROIs().clear();
+            }
+        }
+        view.selectedRoi = null;
+        view.repaint();
+        infoFmt(String.format(LanguageManager.get("roi.msg.rois_removed", "Removed ROIs: {0}"), total),
+                LanguageManager.get("menu_roi_delete_all", "Delete All ROIs in this Series"));
     }
 
     /**
@@ -11413,13 +14915,53 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction) roiDeleteAllROIsWithSameName: (id) sender
      */
     public void roiDeleteAllROIsWithSameName(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> sel = selectedROIs();
+        if (sel.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI is selected.");
+            return;
+        }
+        String name = sel.get(0).getName();
+        if (name == null || name.isEmpty()) {
+            info("roi.msg.no_selection", "Selected ROI has no name.");
+            return;
+        }
+        DCMView view = activeDCMView();
+        int removed = 0;
+        for (DicomPix pix : view.getDcmPixList()) {
+            if (pix == null)
+                continue;
+            java.util.List<com.oculus.jj.model.ROI> rois = pix.getROIs();
+            java.util.Iterator<com.oculus.jj.model.ROI> it = rois.iterator();
+            while (it.hasNext()) {
+                com.oculus.jj.model.ROI roi = it.next();
+                if (name.equals(roi.getName())) {
+                    it.remove();
+                    removed++;
+                }
+            }
+        }
+        if (view.getSelectedRoi() != null && name.equals(view.getSelectedRoi().getName()))
+            view.selectedRoi = null;
+        view.repaint();
+        infoFmt(String.format(LanguageManager.get("roi.msg.rois_removed", "Removed ROIs: {0}"), removed),
+                "Delete All ROIs with Same Name");
     }
 
     /**
      * ROIを選択/選択解除
      * HOROS-20240407準拠: - (IBAction) roiSelectDeselectAll: (id) sender
+     * sender == "deselect" 時に全解除
      */
     public void roiSelectDeselectAll(Object sender) {
+        boolean select = !"deselect".equals(sender);
+        for (com.oculus.jj.model.ROI roi : seriesROIs())
+            roi.setSelected(select);
+        DCMView view = activeDCMView();
+        if (view != null)
+            view.repaint();
+        infoFmt(String.format(LanguageManager.get("roi.msg.selected", "Selected ROIs: {0}"), multiSelectedCount()),
+                select ? LanguageManager.get("menu_roi_select_all", "Select All ROIs")
+                        : LanguageManager.get("menu_roi_deselect_all", "Deselect All ROIs"));
     }
 
     /**
@@ -11427,6 +14969,12 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction) roiGetManager: (id) sender
      */
     public void roiGetManager(Object sender) {
+        DCMView view = activeDCMView();
+        if (view == null) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        AnnotationsPanel.toggle(this, view);
     }
 
     /**
@@ -11434,6 +14982,22 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction) roiGetInfo: (id) sender
      */
     public void roiGetInfo(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty())
+            rois = seriesROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.history_empty", "No statistics available for the selected ROI(s).");
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (com.oculus.jj.model.ROI roi : rois) {
+            sb.append("• ").append(roi.getName() != null ? roi.getName() : "").append("\n");
+            sb.append("  ").append(roi.getType()).append("  ")
+                    .append(String.format("Area=%.2f  Mean=%.2f  SD=%.2f  Min=%.1f  Max=%.1f",
+                            roi.getArea() / 100.0, roi.getMean(), roi.getStDev(), roi.getMin(), roi.getMax()))
+                    .append("\n");
+        }
+        infoFmt(sb.toString(), LanguageManager.get("roi.msg.history", "ROI Statistics"));
     }
 
     /**
@@ -11441,6 +15005,20 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction) roiRename: (id) sender
      */
     public void roiRename(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI is selected.");
+            return;
+        }
+        String name = JOptionPane.showInputDialog(this,
+                LanguageManager.get("menu_roi_rename", "ROI Rename..."), rois.get(0).getName());
+        if (name == null)
+            return;
+        for (com.oculus.jj.model.ROI roi : rois)
+            roi.setName(name);
+        DCMView v = activeDCMView();
+        if (v != null)
+            v.repaint();
     }
 
     /**
@@ -11448,6 +15026,783 @@ public class BrowserController extends JFrame {
      * HOROS-20240407準拠: - (IBAction) roiDefaults: (id) sender
      */
     public void roiDefaults(Object sender) {
+        String name = JOptionPane.showInputDialog(this,
+                LanguageManager.get("menu_roi_defaults", "Set Default ROI Name..."),
+                com.oculus.jj.config.AppPreferences.getRoiDefaultName());
+        if (name == null || name.isEmpty())
+            return;
+        com.oculus.jj.config.AppPreferences.setRoiDefaultName(name);
+    }
+
+    // ========== ROIメニューアクションメソッド（HOROS追加項目） ==========
+
+    /** 表示オプション切替 (HOROS: updateViews:)。
+     *  op=0: 選択中ROIのみ情報表示  op=1: マウスオーバー  op=2: 名前のみ  op=3: コッブ角
+     */
+    private void updateViews(int op) {
+        boolean sel = !com.oculus.jj.config.AppPreferences.isRoiInfoOnlyWhenSelected();
+        com.oculus.jj.config.AppPreferences.setRoiInfoOnlyWhenSelected(sel);
+        DCMView v2 = activeDCMView();
+        if (v2 != null)
+            v2.repaint();
+    }
+
+    // ===== Thickness / Font (HOROS: increaseThickness / decreaseThickness / increaseFontSize / decreaseFontSize) =====
+
+    /** 選択/系列のROI線太を太く (HOROS: increaseThickness:) */
+    public void increaseThickness(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty())
+            rois = seriesROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        float t = rois.get(0).getThickness() + 1.0f;
+        for (com.oculus.jj.model.ROI r : rois)
+            r.setThickness(Math.max(1.0f, t));
+        DCMView v = activeDCMView();
+        if (v != null)
+            v.repaint();
+    }
+
+    /** 選択/系列のROI線太を細く (HOROS: decreaseThickness:) */
+    public void decreaseThickness(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty())
+            rois = seriesROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        float t = rois.get(0).getThickness() - 1.0f;
+        for (com.oculus.jj.model.ROI r : rois)
+            r.setThickness(Math.max(1.0f, t));
+        DCMView v = activeDCMView();
+        if (v != null)
+            v.repaint();
+    }
+
+    /** ROIフォントを大きく (HOROS: increaseFontSize:) */
+    public void increaseFontSize(Object sender) {
+        double s = com.oculus.jj.config.AppPreferences.getRoiFontScale() + 0.25;
+        com.oculus.jj.config.AppPreferences.setRoiFontScale(Math.min(3.0, s));
+        DCMView v = activeDCMView();
+        if (v != null)
+            v.repaint();
+    }
+
+    /** ROIフォントを小さく (HOROS: decreaseFontSize:) */
+    public void decreaseFontSize(Object sender) {
+        double s = com.oculus.jj.config.AppPreferences.getRoiFontScale() - 0.25;
+        com.oculus.jj.config.AppPreferences.setRoiFontScale(Math.max(0.5, s));
+        DCMView v = activeDCMView();
+        if (v != null)
+            v.repaint();
+    }
+
+    // ===== Flip (HOROS: flipROIHorizontally / flipROIVertically) =====
+
+    /** 選択ROIを水平反転 (HOROS: flipROIHorizontally:) */
+    public void flipROIHorizontally(Object sender) {
+        flipROI(true);
+    }
+
+    /** 選択ROIを垂直反転 (HOROS: flipROIVertically:) */
+    public void flipROIVertically(Object sender) {
+        flipROI(false);
+    }
+
+    private void flipROI(boolean horizontal) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI is selected.");
+            return;
+        }
+        DCMView view = activeDCMView();
+        int w = view != null && view.getCurDCM() != null ? view.getCurDCM().getWidth() : 0;
+        int h = view != null && view.getCurDCM() != null ? view.getCurDCM().getHeight() : 0;
+        for (com.oculus.jj.model.ROI roi : rois) {
+            java.util.List<java.awt.geom.Point2D.Float> pts = roi.getPoints();
+            for (int i = 0; i < pts.size(); i++) {
+                java.awt.geom.Point2D.Float p = pts.get(i);
+                if (horizontal && w > 0)
+                    pts.set(i, new java.awt.geom.Point2D.Float(w - p.x, p.y));
+                else if (!horizontal && h > 0)
+                    pts.set(i, new java.awt.geom.Point2D.Float(p.x, h - p.y));
+            }
+            roi.setPoints(new java.util.ArrayList<>(pts));
+        }
+        if (view != null)
+            view.repaint();
+    }
+
+    // ===== Statistics (HOROS: roiHistogram) =====
+
+    /** 選択ROIのヒストグラム表示 (HOROS: roiHistogram:) */
+    public void roiHistogram(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI is selected.");
+            return;
+        }
+        com.oculus.jj.model.ROI roi = rois.get(0);
+        int[] bins = new int[64];
+        DCMView view = activeDCMView();
+        DicomPix pix = view != null ? view.getCurDCM() : null;
+        if (pix == null)
+            return;
+        int w = pix.getWidth();
+        int h = pix.getHeight();
+        for (java.awt.geom.Point2D.Float p : roi.getPoints()) {
+            if (p.x < 0 || p.x >= w || p.y < 0 || p.y >= h)
+                continue;
+            int v = pix.getShortData()[(int) p.y * w + (int) p.x] & 0xFFFF;
+            int bin = Math.min(63, v / 64);
+            bins[bin]++;
+        }
+        int max = 1;
+        for (int b : bins)
+            max = Math.max(max, b);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < bins.length; i++) {
+            sb.append(String.format("%5d-%5d ", i * 64, i * 64 + 63));
+            int bar = (int) (Math.round((double) bins[i] / max * 40));
+            for (int k = 0; k < bar; k++)
+                sb.append('#');
+            sb.append("  ").append(bins[i]).append("\n");
+        }
+        javax.swing.JTextArea ta = new javax.swing.JTextArea(sb.toString(), 30, 80);
+        ta.setFont(new java.awt.Font("Monospaced", java.awt.Font.PLAIN, 11));
+        ta.setEditable(false);
+        javax.swing.JScrollPane sp = new javax.swing.JScrollPane(ta);
+        sp.setPreferredSize(new java.awt.Dimension(420, 500));
+        JOptionPane.showMessageDialog(this, sp,
+                LanguageManager.get("roi.msg.history", "ROI Statistics") + " - "
+                        + (roi.getName() != null ? roi.getName() : ""),
+                JOptionPane.INFORMATION_MESSAGE);
+    }
+
+    // ===== Layer / Volume / Propagate (HOROS) =====
+
+    /** 選択ROIからレイヤーを作成 (HOROS: createLayerROIFromSelectedROI:) - プレースホルダ */
+    public void createLayerROIFromSelectedROI(Object sender) {
+        info("roi.msg.not_implemented", "Not yet implemented in this port.");
+    }
+
+    /** ROI体積 / Generate Missing ROIs (HOROS: roiVolume: tag=0/1) */
+    public void roiVolume(Object sender) {
+        int op = (sender instanceof Integer) ? (Integer) sender : 0;
+        if (op == 1) {
+            generateMissingROIs();
+            return;
+        }
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI is selected.");
+            return;
+        }
+        DCMView view = activeDCMView();
+        DicomPix pix = view != null ? view.getCurDCM() : null;
+        double thickness = pix != null ? pix.getSliceThickness() : 1.0;
+        if (thickness <= 0)
+            thickness = 1.0;
+        double volume = 0;
+        for (com.oculus.jj.model.ROI roi : rois)
+            volume += roi.getArea() / 100.0 * thickness;
+        infoFmt(String.format("%.2f mm^3", volume), LanguageManager.get("roi.msg.volume", "ROI Volume (approx.)"));
+    }
+
+    /**
+     * HOROS-20240407準拠: computeVolume ... generateMissingROIs:YES相当。
+     * 選択したROIの名前を共有するスライス間にある「空のスライス」に、
+     * 隣接する2つの同名ROIを線形補間（点同士の比率補間）した生成ROIを挿入する。
+     * comments="morphing generated" で識別し、 roiDeleteGeneratedROIs で削除可能。
+     * 近似: HOROSのITK等値線/isoContourではなく、点列の線形補間を使う（点列長が一致しない場合は一致部分のみ使用）。
+     */
+    private void generateMissingROIs() {
+        DCMView view = activeDCMView();
+        if (view == null) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI is selected.");
+            return;
+        }
+        com.oculus.jj.model.ROI src = rois.get(0);
+        String name = src.getName();
+        List<DicomPix> pixList = view.getDcmPixList();
+        if (pixList == null || pixList.size() < 2) {
+            info("roi.msg.single_image", "There is only one image in this series. Nothing to propagate!");
+            return;
+        }
+
+        // (1) まず、既に生成済みの同名ROIを削除（HOROS: roiDeleteGeneratedROIsForName: [selectedRoi name]）
+        int removed = 0;
+        for (DicomPix pix : pixList) {
+            if (pix == null)
+                continue;
+            java.util.List<com.oculus.jj.model.ROI> rr = pix.getROIs();
+            for (int i = rr.size() - 1; i >= 0; i--) {
+                com.oculus.jj.model.ROI r = rr.get(i);
+                if (r != null && "morphing generated".equals(r.getComments())
+                        && (name == null || name.equals(r.getName()))) {
+                    rr.remove(i);
+                    removed++;
+                }
+            }
+        }
+
+        // (2) 各スライス上の同名ROIをスライス順に収集
+        int n = pixList.size();
+        @SuppressWarnings("unchecked")
+        com.oculus.jj.model.ROI[] roiBySlice = new com.oculus.jj.model.ROI[n];
+        for (int i = 0; i < n; i++) {
+            DicomPix pix = pixList.get(i);
+            if (pix == null)
+                continue;
+            for (com.oculus.jj.model.ROI r : pix.getROIs()) {
+                if (r != null && name != null && name.equals(r.getName())
+                        && !"morphing generated".equals(r.getComments())) {
+                    roiBySlice[i] = r;
+                    break;
+                }
+            }
+        }
+
+        // (3) 隣接する2つの同名ROIの間の空きスライスに補間ROIを生成
+        int generated = 0;
+        com.oculus.jj.model.ROI last = null;
+        int lastIdx = -1;
+        for (int i = 0; i < n; i++) {
+            if (roiBySlice[i] != null) {
+                if (last != null && (lastIdx + 1) < i) {
+                    for (int y = lastIdx + 1; y < i; y++) {
+                        float ratio = (float) (y - lastIdx) / (float) (i - lastIdx);
+                        com.oculus.jj.model.ROI c = morphBetween(last, roiBySlice[i], ratio);
+                        if (c != null) {
+                            DicomPix targetPix = pixList.get(y);
+                            if (targetPix != null) {
+                                targetPix.addROI(c);
+                                generated++;
+                            }
+                        }
+                    }
+                }
+                last = roiBySlice[i];
+                lastIdx = i;
+            }
+        }
+        view.repaint();
+        infoFmt(String.format(LanguageManager.get("roi.msg.generated", "Removed {0} previous, generated {1} new ROI(s)."), removed, generated),
+                LanguageManager.get("roi.msg.generated_title", "Generate Missing ROIs"));
+    }
+
+    /**
+     * 2つのROIの点列を線形補間（HOROS: roiMorphingBetween: の近似）。
+     * 点列長が異なる場合は短い方の長さを基準に補間する。
+     * 生成ROI: type=tCPolygon, name=親名, comments="morphing generated"。
+     */
+    private com.oculus.jj.model.ROI morphBetween(com.oculus.jj.model.ROI a,
+            com.oculus.jj.model.ROI b, float ratio) {
+        if (a == null || b == null)
+            return null;
+        List<java.awt.geom.Point2D.Float> aPts = a.getPoints();
+        List<java.awt.geom.Point2D.Float> bPts = b.getPoints();
+        if (aPts == null || bPts == null || aPts.size() < 2 || bPts.size() < 2)
+            return null;
+        int m = Math.min(aPts.size(), bPts.size());
+        if (m < 2)
+            return null;
+        List<java.awt.geom.Point2D.Float> out = new ArrayList<>(m);
+        for (int i = 0; i < m; i++) {
+            java.awt.geom.Point2D.Float p0 = aPts.get(i);
+            java.awt.geom.Point2D.Float p1 = bPts.get(i);
+            float x = (float) (p0.x + (p1.x - p0.x) * ratio);
+            float y = (float) (p0.y + (p1.y - p0.y) * ratio);
+            out.add(new java.awt.geom.Point2D.Float(x, y));
+        }
+        com.oculus.jj.model.ROI c = new com.oculus.jj.model.ROI(DCMView.ToolMode.tCPolygon,
+                (float) a.getPixelSpacingX(), (float) a.getPixelSpacingY(), null);
+        c.setPoints(out);
+        c.setName(a.getName());
+        c.setColor(a.getColor());
+        c.setOpacity(a.getOpacity());
+        c.setThickness(a.getThickness());
+        c.setComments("morphing generated");
+        c.setSelected(false);
+        return c;
+    }
+
+    /** 生成ROIを削除 (HOROS: roiDeleteGeneratedROIs:)
+     *  HOROS: comments == "morphing generated" のROIを削除する。
+     */
+    public void roiDeleteGeneratedROIs(Object sender) {
+        DCMView view = activeDCMView();
+        if (view == null) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        int removed = 0;
+        for (DicomPix pix : view.getDcmPixList()) {
+            if (pix == null)
+                continue;
+            java.util.List<com.oculus.jj.model.ROI> rois = pix.getROIs();
+            for (int i = rois.size() - 1; i >= 0; i--) {
+                com.oculus.jj.model.ROI r = rois.get(i);
+                if (r != null && "morphing generated".equals(r.getComments())) {
+                    rois.remove(i);
+                    removed++;
+                }
+            }
+        }
+        view.repaint();
+        infoFmt(String.format(LanguageManager.get("roi.msg.generated_deleted", "Removed {0} generated ROI(s)."), removed),
+                LanguageManager.get("roi.msg.generated_deleted_title", "Remove Generated ROIs"));
+    }
+
+    /** ROI内容消去/復元 (HOROS: roiVolumeEraseRestore:) */
+    public void roiVolumeEraseRestore(Object sender) {
+        int op = (sender instanceof Integer) ? (Integer) sender : 0;
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI is selected.");
+            return;
+        }
+        DCMView view = activeDCMView();
+        if (view == null || view.getCurDCM() == null) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        for (com.oculus.jj.model.ROI roi : rois)
+            roi.setEraseMode(op == 1);
+        view.repaint();
+    }
+
+    /** ROI伝播 (HOROS: roiPropagateSetup:)
+     *  HOROSではダイアログで伝播範囲を指定する。
+     *  Java版では簡易ダイアログで「全フレームへ伝播」を実行。
+     */
+    public void roiPropagateSetup(Object sender) {
+        DCMView view = activeDCMView();
+        if (view == null) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        List<DicomPix> pixList = view.getDcmPixList();
+        if (pixList == null || pixList.size() < 2) {
+            info("roi.msg.single_image", "There is only one image in this series. Nothing to propagate!");
+            return;
+        }
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI(s) selected to propagate on the series!");
+            return;
+        }
+        int from = 0, to = pixList.size() - 1;
+        int cur = view.getCurImage();
+        int confirm = JOptionPane.showConfirmDialog(this,
+                LanguageManager.get("roi.msg.propagate_all",
+                        "Propagate selected ROI(s) to all frames of the series?"),
+                LanguageManager.get("roi.msg.propagate_title", "Propagate ROI"),
+                JOptionPane.YES_NO_OPTION, JOptionPane.QUESTION_MESSAGE);
+        if (confirm != JOptionPane.YES_OPTION)
+            return;
+        int added = 0;
+        for (int i = from; i <= to; i++) {
+            if (i == cur)
+                continue;
+            DicomPix pix = pixList.get(i);
+            if (pix == null)
+                continue;
+            for (com.oculus.jj.model.ROI roi : rois) {
+                pix.addROI(roi.copy());
+                added++;
+            }
+        }
+        view.repaint();
+        infoFmt(String.format(LanguageManager.get("roi.msg.propagated", "Propagated {0} ROI(s) to other frames."), added),
+                LanguageManager.get("roi.msg.propagated_title", "ROI Propagation"));
+    }
+
+    /** ROI伝播スラブ (HOROS: roiPropagateSlab:)
+     *  HOROS: スラブ(stack)内の近傍スライスに選択ROIをコピーする。
+     *  Java版: 現在スライスの前後 N 枚の範囲にコピー（N はスライス厚/ピクセル間隔から推定、最小1）。
+     */
+    public void roiPropagateSlab(Object sender) {
+        DCMView view = activeDCMView();
+        if (view == null) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        List<DicomPix> pixList = view.getDcmPixList();
+        if (pixList == null || pixList.size() < 2) {
+            info("roi.msg.single_image", "There is only one image in this series. Nothing to propagate!");
+            return;
+        }
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI(s) selected to propagate on the series!");
+            return;
+        }
+        // スラブの厚さを推定（スライス厚/ピクセル間隔から。1以上の整数）
+        int slab = 1;
+        DicomPix curPix = pixList.get(Math.min(view.getCurImage(), pixList.size() - 1));
+        if (curPix != null) {
+            double ps = curPix.getPixelSpacingY();
+            double th = curPix.getSliceThickness();
+            if (ps > 0 && th > 0)
+                slab = Math.max(1, (int) Math.round(th / ps));
+        }
+        int cur = view.getCurImage();
+        int start = Math.max(0, cur - slab);
+        int end = Math.min(pixList.size() - 1, cur + slab);
+        int added = 0;
+        for (int i = start; i <= end; i++) {
+            if (i == cur)
+                continue;
+            DicomPix pix = pixList.get(i);
+            if (pix == null)
+                continue;
+            for (com.oculus.jj.model.ROI roi : rois) {
+                pix.addROI(roi.copy());
+                added++;
+            }
+        }
+        view.repaint();
+        infoFmt(String.format(LanguageManager.get("roi.msg.propagated_slab", "Propagated {0} ROI(s) to ±{1} slab frame(s)."), added, slab),
+                LanguageManager.get("roi.msg.propagated_slab_title", "ROI Propagate to Slab"));
+    }
+
+    // ===== Group / Lock / Selectable (HOROS) =====
+
+    /** 選択ROIをグループ化 (HOROS: groupSelectedROIs:) */
+    public void groupSelectedROIs(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI is selected.");
+            return;
+        }
+        // HOROS: newGroupID = [NSDate timeIntervalSinceReferenceDate] (一意な時刻ベースID)
+        long gid = System.currentTimeMillis();
+        for (com.oculus.jj.model.ROI r : rois)
+            r.setGroupID((int) gid);
+        DCMView v = activeDCMView();
+        if (v != null)
+            v.repaint();
+        info("roi.msg.grouped", "ROI group updated.");
+    }
+
+    /** 選択ROIのグループ解除 (HOROS: ungroupSelectedROIs:) */
+    public void ungroupSelectedROIs(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI is selected.");
+            return;
+        }
+        // HOROS: newGroupID = 0 (非グループ)
+        for (com.oculus.jj.model.ROI r : rois)
+            r.setGroupID(-1);
+        DCMView v = activeDCMView();
+        if (v != null)
+            v.repaint();
+        info("roi.msg.ungrouped", "ROI group cleared.");
+    }
+
+    /** 選択ROIをロック (HOROS: lockSelectedROIs:) */
+    public void lockSelectedROIs(Object sender) {
+        setROIsLock(true);
+    }
+
+    /** 選択ROIのロック解除 (HOROS: unlockSelectedROIs:) */
+    public void unlockSelectedROIs(Object sender) {
+        setROIsLock(false);
+    }
+
+    private void setROIsLock(boolean lock) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty())
+            rois = seriesROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        for (com.oculus.jj.model.ROI r : rois)
+            r.setLocked(lock);
+        DCMView v = activeDCMView();
+        if (v != null)
+            v.repaint();
+    }
+
+    /** 選択ROIを選択不能にする (HOROS: makeSelectedROIsUnselectable:) */
+    public void makeSelectedROIsUnselectable(Object sender) {
+        setROIsSelectable(false, false);
+    }
+
+    /** 全ROIを選択可能にする (HOROS: makeAllROIsSelectable:) */
+    public void makeAllROIsSelectable(Object sender) {
+        setROIsSelectable(true, true);
+    }
+
+    private void setROIsSelectable(boolean selectable, boolean all) {
+        java.util.List<com.oculus.jj.model.ROI> rois = all ? seriesROIs() : selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        for (com.oculus.jj.model.ROI r : rois)
+            r.setSelectable(selectable);
+        DCMView v = activeDCMView();
+        if (v != null)
+            v.repaint();
+    }
+
+    // ===== Set Pixel Values / Grow Region (HOROS) =====
+
+    /** ROI内のピクセル値を設定 (HOROS: roiSetPixelsSetup:) */
+    public void roiSetPixelsSetup(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI is selected.");
+            return;
+        }
+        String s = JOptionPane.showInputDialog(this,
+                LanguageManager.get("menu_roi_set_pixel_values", "Set Pixel Values to..."), "0");
+        if (s == null)
+            return;
+        int val;
+        try {
+            val = (int) Short.parseShort(s.trim());
+        } catch (Exception ex) {
+            val = 0;
+        }
+        DCMView view = activeDCMView();
+        if (view == null || view.getCurDCM() == null) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        DicomPix pix = view.getCurDCM();
+        short[] data = pix.getShortData();
+        if (data == null)
+            return;
+        int w = pix.getWidth();
+        int h = pix.getHeight();
+        int count = 0;
+        for (com.oculus.jj.model.ROI roi : rois) {
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    if (roi.isPointInside(new java.awt.geom.Point2D.Float(x, y))) {
+                        data[y * w + x] = (short) val;
+                        count++;
+                    }
+                }
+            }
+        }
+        pix.setShortImageData(data);
+        view.repaint();
+        infoFmt(String.format(LanguageManager.get("roi.msg.pixels_set", "Pixel values set inside ROI: {0}"), count),
+                LanguageManager.get("menu_roi_set_pixel_values", "Set Pixel Values to..."));
+    }
+
+    /** 領域成長 (HOROS: segmentationTest:) - 既存のViewer3DController実装にフォールバック */
+    public void segmentationTest(Object sender) {
+        DCMView view = activeDCMView();
+        if (view == null) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        // 領域成長は3D Viewer内の実装(Viewer3DController)に委譲するのがHOROS準拠。
+        // 2Dメニューからは案内表示にとどめる
+        infoFmt(LanguageManager.get("roi.msg.not_implemented", "Not yet implemented in this port."),
+                LanguageManager.get("menu_roi_grow_region", "Grow Region (2D/3D Segmentation)..."));
+    }
+
+    // ===== Brush ROIs (HOROS) =====
+
+    /** ブラッシュROI (HOROS: applyConvolutionOnSource: tag=0) - プレースホルダ */
+    public void applyConvolutionOnSource(Object sender) {
+        DCMView view = activeDCMView();
+        if (view == null) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        view.currentTool = DCMView.ToolMode.tBrush;
+        view.repaint();
+    }
+
+    /** ブラッシュ形態学操作 (HOROS: morphoSelectedBrushROI:) */
+    public void morphoSelectedBrushROI(Object sender) {
+        int op = (sender instanceof Integer) ? (Integer) sender : 0;
+        DCMView view = activeDCMView();
+        if (view == null) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        boolean ok;
+        switch (op) {
+            case 1: // Dilatation
+                ok = view.applyBrushMorph(true, 2);
+                break;
+            case 2: // Closing (Dilate + Erode)
+                view.applyBrushMorph(true, 2);
+                ok = view.applyBrushMorph(false, 2);
+                break;
+            case 3: // Opening (Erode + Dilate)
+                view.applyBrushMorph(false, 2);
+                ok = view.applyBrushMorph(true, 2);
+                break;
+            default:
+                ok = false;
+        }
+        if (!ok)
+            info("roi.msg.no_selection", "No ROI is selected.");
+    }
+
+    // ===== Convert / Merge (HOROS) =====
+
+    /** ブラッシュ/ポリゴン変換 (HOROS: convertBrushPolygon:)
+     *  HOROS: textureベース（brush→ITKコンター抽出 / polygon→texture化）。
+     *  Java版: 近似で
+     *   - ブラッシュ(点集合) → ポリゴン: 点の凸包(convex hull)をポリゴンとして作成
+     *   - ポリゴン(点集合) → ブラッシュ: 辺を密化した点をブラッシュとして作成
+     */
+    public void convertBrushPolygon(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        if (rois.isEmpty()) {
+            info("roi.msg.no_selection", "No ROI is selected.");
+            return;
+        }
+        DCMView view = activeDCMView();
+        if (view == null) {
+            info("roi.msg.no_rois", "No ROIs in the current series.");
+            return;
+        }
+        DicomPix pix = view.getCurDCM();
+        if (pix == null)
+            return;
+        int converted = 0;
+        for (com.oculus.jj.model.ROI roi : rois) {
+            List<java.awt.geom.Point2D.Float> pts = roi.getPoints();
+            if (pts == null || pts.size() < 2)
+                continue;
+            DCMView.ToolMode newType;
+            List<java.awt.geom.Point2D.Float> newPts;
+            if (roi.getType() == DCMView.ToolMode.tPencil || roi.isEraseMode()
+                    || roi.getThickness() > 1) {
+                // ブラッシュ → ポリゴン（凸包）
+                newType = DCMView.ToolMode.tCPolygon;
+                newPts = convexHull(pts);
+            } else if (roi.getType() == DCMView.ToolMode.tCPolygon
+                    || roi.getType() == DCMView.ToolMode.tOPolygon
+                    || roi.getType() == DCMView.ToolMode.tPencil) {
+                // ポリゴン → ブラッシュ（辺の密化）
+                newType = DCMView.ToolMode.tPencil;
+                newPts = densifyPolygon(pts, 8);
+            } else {
+                continue;
+            }
+            if (newPts == null || newPts.size() < 2)
+                continue;
+            com.oculus.jj.model.ROI nroi = new com.oculus.jj.model.ROI(newType,
+                    (float) pix.getPixelSpacingX(), (float) pix.getPixelSpacingY(), null);
+            nroi.setPoints(newPts);
+            nroi.setName(roi.getName());
+            nroi.setComments(roi.getComments());
+            nroi.setColor(roi.getColor());
+            nroi.setOpacity(roi.getOpacity());
+            nroi.setSelected(true);
+            pix.addROI(nroi);
+            pix.removeROI(roi);
+            if (newType == DCMView.ToolMode.tPencil)
+                nroi.setThickness(3);
+            converted++;
+        }
+        view.repaint();
+        infoFmt(String.format(LanguageManager.get("roi.msg.converted", "Converted {0} ROI(s)."), converted),
+                LanguageManager.get("roi.msg.converted_title", "Convert Brush/Polygon"));
+    }
+
+    /** ブラッシュROI結合 (HOROS: mergeBrushROI:)
+     *  HOROS: textureの統合。Java版: 点集合の統合（最初のROIに他の点を追加し、他を削除）。
+     */
+    public void mergeBrushROI(Object sender) {
+        java.util.List<com.oculus.jj.model.ROI> rois = selectedROIs();
+        // 同じタイプかつ点集合を持つものだけを扱う
+        java.util.List<com.oculus.jj.model.ROI> brush = new java.util.ArrayList<>();
+        for (com.oculus.jj.model.ROI r : rois) {
+            if (r != null && r.getPoints() != null && !r.getPoints().isEmpty()
+                    && (r.getType() == DCMView.ToolMode.tPencil || r.getThickness() > 1))
+                brush.add(r);
+        }
+        if (brush.size() < 2) {
+            info("roi.msg.merge_need_two", "Select at least two brush ROIs to merge.");
+            return;
+        }
+        DCMView view = activeDCMView();
+        if (view == null)
+            return;
+        DicomPix pix = view.getCurDCM();
+        if (pix == null)
+            return;
+        com.oculus.jj.model.ROI target = brush.get(0);
+        List<java.awt.geom.Point2D.Float> all = new ArrayList<>(target.getPoints());
+        for (int i = 1; i < brush.size(); i++) {
+            all.addAll(brush.get(i).getPoints());
+            pix.removeROI(brush.get(i));
+        }
+        target.setPoints(all);
+        view.repaint();
+        infoFmt(String.format(LanguageManager.get("roi.msg.merged", "Merged {0} brush ROIs."), brush.size()),
+                LanguageManager.get("roi.msg.merged_title", "Merge Brush ROIs"));
+    }
+
+    /** Andrew's monotone chain convex hull（ブラシ→ポリゴンの近似） */
+    private static List<java.awt.geom.Point2D.Float> convexHull(List<java.awt.geom.Point2D.Float> pts) {
+        List<java.awt.geom.Point2D.Float> p = new ArrayList<>(pts);
+        p.sort((a, b) -> a.x != b.x ? Float.compare(a.x, b.x) : Float.compare(a.y, b.y));
+        int n = p.size();
+        if (n <= 2)
+            return p;
+        java.util.List<java.awt.geom.Point2D.Float> hull = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            while (hull.size() >= 2 && cross(hull.get(hull.size() - 2), hull.get(hull.size() - 1), p.get(i)) <= 0)
+                hull.remove(hull.size() - 1);
+            hull.add(p.get(i));
+        }
+        int lower = hull.size() + 1;
+        for (int i = n - 2; i >= 0; i--) {
+            while (hull.size() > lower && cross(hull.get(hull.size() - 2), hull.get(hull.size() - 1), p.get(i)) <= 0)
+                hull.remove(hull.size() - 1);
+            hull.add(p.get(i));
+        }
+        hull.remove(hull.size() - 1);
+        return hull;
+    }
+
+    private static int cross(java.awt.geom.Point2D.Float o, java.awt.geom.Point2D.Float a, java.awt.geom.Point2D.Float b) {
+        long v = Math.round((a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x));
+        if (v > 0) return 1;
+        if (v < 0) return -1;
+        return 0;
+    }
+
+    /** ポリゴンの辺を密化（ポリゴン→ブラシの近似） */
+    private static List<java.awt.geom.Point2D.Float> densifyPolygon(List<java.awt.geom.Point2D.Float> pts, int perEdge) {
+        List<java.awt.geom.Point2D.Float> out = new ArrayList<>();
+        int n = pts.size();
+        for (int i = 0; i < n; i++) {
+            java.awt.geom.Point2D.Float a = pts.get(i);
+            java.awt.geom.Point2D.Float b = pts.get((i + 1) % n);
+            for (int s = 0; s < perEdge; s++) {
+                double t = (double) s / perEdge;
+                out.add(new java.awt.geom.Point2D.Float(
+                        (float) (a.x + (b.x - a.x) * t),
+                        (float) (a.y + (b.y - a.y) * t)));
+            }
+        }
+        return out;
     }
 
     /**
@@ -11764,42 +16119,149 @@ public class BrowserController extends JFrame {
             vc.dispose();
     }
 
-    /** Resize current viewer window by percentage */
-    private void resizeWindowByPercent(int percent) {
-        BrowserController bc = BrowserController.currentBrowser();
-        if (bc == null || bc.getState() != java.awt.Frame.NORMAL)
+    /** Resize image zoom level (HOROS: DCMView.m resizeWindow: tag 0..5 → resizeWindowToScale:)
+     *  0: 25% / 1: 50% / 2: 100% / 3: 200% / 4: 300% / 5: iPod Video (320px基準) */
+    private void resizeWindowToScale(int tag) {
+        DCMView view = getActiveDCMViewForEdit();
+        if (view == null)
             return;
-        java.awt.Dimension screenSize = java.awt.Toolkit.getDefaultToolkit().getScreenSize();
-        int w = (int) (screenSize.width * percent / 100);
-        int h = (int) (screenSize.height * percent / 100);
-        bc.setSize(Math.min(w, screenSize.width), Math.min(h, screenSize.height));
+        float resizeScale;
+        switch (tag) {
+            case 0:
+                resizeScale = 0.25f;
+                break;
+            case 1:
+                resizeScale = 0.5f;
+                break;
+            case 2:
+                resizeScale = 1.0f;
+                break;
+            case 3:
+                resizeScale = 2.0f;
+                break;
+            case 4:
+                resizeScale = 3.0f;
+                break;
+            case 5: { // iPod Video: 320pxを基準に画像をフィット
+                DicomPix pix = view.getCurDCM();
+                if (pix == null)
+                    return;
+                int w = pix.getWidth();
+                int h = pix.getHeight();
+                if (w <= 0 || h <= 0)
+                    return;
+                float widthRatio = 320.0f / w;
+                float heightRatio = 320.0f / h;
+                resizeScale = Math.min(widthRatio, heightRatio);
+                break;
+            }
+            default:
+                return;
+        }
+        view.setScaleValue(resizeScale);
+        view.repaint();
+    }
+
+    /** Bring all viewer windows to front (HOROS: arrangeInFront:) */
+    private void bringAllToFront() {
+        for (java.awt.Window w : java.awt.Window.getWindows()) {
+            if (w.isVisible() && w != this)
+                w.toFront();
+        }
     }
 
     /** Export to DICOM Network Node (PACS) */
     private void exportToPACS() {
-        javax.swing.JMenuItem sendItem = new javax.swing.JMenuItem(MenuResourceLoader.getString("file_send_to_node"));
-        sendItem.addActionListener(e -> {
-            DCMView view = getActiveDCMViewForEdit();
-            if (view == null || view.curDCM == null) {
-                JOptionPane.showMessageDialog(BrowserController.this, "No active viewer to export", "Export to PACS",
-                        JOptionPane.WARNING_MESSAGE);
-                return;
+        DCMView view = getActiveDCMViewForEdit();
+        if (view == null || view.curDCM == null) {
+            infoFmt(LanguageManager.get("pacs.export.no_view", "No active viewer to export."),
+                    LanguageManager.get("net_title", "Network"));
+            return;
+        }
+
+        List<com.oculus.jj.model.DicomNode> nodes = com.oculus.jj.model.DicomNodeManager.getInstance().getNodes();
+        if (nodes.isEmpty()) {
+            infoFmt(LanguageManager.get("pacs.export.no_nodes", "No DICOM destination nodes are configured."),
+                    LanguageManager.get("net_title", "Network"));
+            return;
+        }
+        Object destination = JOptionPane.showInputDialog(this,
+                LanguageManager.get("pacs.export.select_node", "Select a destination node:"),
+                LanguageManager.get("pacs.export.title", "Export to DICOM Network Node"),
+                JOptionPane.QUESTION_MESSAGE, null, nodes.toArray(), nodes.get(0));
+        if (!(destination instanceof com.oculus.jj.model.DicomNode)) return;
+        com.oculus.jj.model.DicomNode node = (com.oculus.jj.model.DicomNode) destination;
+
+        java.util.LinkedHashMap<String, java.io.File> filesByPath = new java.util.LinkedHashMap<>();
+        List<DicomPix> pixList = view.getDcmPixList();
+        if (pixList != null) {
+            for (DicomPix pix : pixList) {
+                if (pix == null) continue;
+                String path = pix.getSrcFile();
+                if ((path == null || path.isEmpty()) && pix.getImageObj() != null) {
+                    path = pix.getImageObj().completePath();
+                }
+                if (path == null || path.isEmpty()) continue;
+                java.io.File file = new java.io.File(path);
+                if (file.isFile()) filesByPath.putIfAbsent(file.getAbsolutePath(), file);
             }
-            PACSQuerySettingsDialog dialog = new PACSQuerySettingsDialog(BrowserController.this);
-            dialog.pack();
-            dialog.setLocationRelativeTo(BrowserController.this);
-            dialog.setVisible(true);
-        });
-        javax.swing.JMenuItem selectNodeItem = new javax.swing.JMenuItem(
-                MenuResourceLoader.getString("file_select_node"));
-        selectNodeItem.addActionListener(e -> {
-            JOptionPane.showMessageDialog(BrowserController.this, "Node selection pending", "Export to PACS",
-                    JOptionPane.INFORMATION_MESSAGE);
-        });
-        JPopupMenu popup = new JPopupMenu();
-        popup.add(sendItem);
-        popup.add(selectNodeItem);
-        popup.show(this, 0, this.getY());
+        }
+        if (filesByPath.isEmpty()) {
+            infoFmt(LanguageManager.get("pacs.export.no_files", "No local DICOM files are available in this viewer."),
+                    LanguageManager.get("pacs.export.title", "Export to DICOM Network Node"));
+            return;
+        }
+        List<java.io.File> files = new ArrayList<>(filesByPath.values());
+        int answer = JOptionPane.showConfirmDialog(this,
+                String.format(LanguageManager.get("pacs.export.confirm", "Send %d DICOM file(s) to %s?"),
+                        files.size(), node.getName()),
+                LanguageManager.get("pacs.export.title", "Export to DICOM Network Node"),
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE);
+        if (answer != JOptionPane.OK_OPTION) return;
+
+        javax.swing.ProgressMonitor progress = new javax.swing.ProgressMonitor(this,
+                LanguageManager.get("pacs.export.progress", "Sending DICOM files..."), "", 0, files.size());
+        progress.setMillisToDecideToPopup(0);
+        new javax.swing.SwingWorker<Integer, Integer>() {
+            private final List<String> failures = new ArrayList<>();
+
+            @Override
+            protected Integer doInBackground() {
+                int sent = 0;
+                for (int i = 0; i < files.size() && !progress.isCanceled(); i++) {
+                    java.io.File file = files.get(i);
+                    publish(i);
+                    try {
+                        com.oculus.jj.model.DicomService.getInstance().store(node, file);
+                        sent++;
+                    } catch (Exception ex) {
+                        failures.add(file.getName() + ": " + ex.getMessage());
+                    }
+                }
+                return sent;
+            }
+
+            @Override
+            protected void process(List<Integer> indexes) {
+                if (indexes.isEmpty()) return;
+                int index = indexes.get(indexes.size() - 1);
+                progress.setNote(files.get(index).getName());
+                progress.setProgress(index + 1);
+            }
+
+            @Override
+            protected void done() {
+                progress.close();
+                try {
+                    String message = String.format(LanguageManager.get("pacs.export.done", "Sent %d of %d DICOM file(s)."),
+                            get(), files.size());
+                    if (!failures.isEmpty()) message += "\n" + String.join("\n", failures);
+                    infoFmt(message, LanguageManager.get("pacs.export.title", "Export to DICOM Network Node"));
+                } catch (Exception ex) {
+                    infoFmt(String.valueOf(ex.getMessage()), LanguageManager.get("pacs.export.fail", "DICOM send failed"));
+                }
+            }
+        }.execute();
     }
 
     /** Export to Movie dialog */
@@ -11820,7 +16282,16 @@ public class BrowserController extends JFrame {
                 LanguageManager.get("export.title.jpeg", "Export JPEG"));
     }
 
-    /** 画像エクスポート共通処理（JPEG/TIFF）。複数フレーム時はフォルダ一括出力に対応 */
+    /**
+     * 画像エクスポート共通処理（JPEG/TIFF）。
+     * 複数ビュー/複数フレーム時はフォルダ一括出力に対応。
+     *
+     * HOROS-20240407準拠のPreferences連携:
+     * - {@code viewers.exportTiled} (既定 true): 全タイルビューの current frame を一括エクスポート
+     * - {@code viewers.exportOpen}  (既定 true): エクスポート完了後、デフォルトアプリで開く
+     * - {@code viewers.exportCrop}  (既定 true): 表示中のビュー領域（ROI/アノテーション込み）を出力
+     *   - false: 元 DICOM のフレームサイズで出力（余白なし）
+     */
     private void exportImageBatch(String format, String[] exts, String title) {
         DCMView view = getActiveDCMViewForEdit();
         if (view == null || view.curDCM == null) {
@@ -11829,18 +16300,45 @@ public class BrowserController extends JFrame {
                     title, JOptionPane.WARNING_MESSAGE);
             return;
         }
+
+        boolean exportTiled = com.oculus.jj.config.AppPreferences.getBool("viewers.exportTiled", true);
+        // viewers.exportTiled がONかつ複数の2Dビューが表示されている場合は、
+        // 全ビューの current frame を一括してエクスポート対象にする
+        // (HOROS "If there are tiled views, export all tiled views, not only the selected view")
+        if (exportTiled) {
+            java.util.List<ViewerController> displayed = ViewerController.getDisplayed2DViewers();
+            if (displayed.size() > 1) {
+                java.util.List<DicomPix> all = new java.util.ArrayList<>();
+                java.util.List<DCMView> views = new java.util.ArrayList<>();
+                for (ViewerController vc : displayed) {
+                    DCMView v = vc.getImageView();
+                    if (v == null || v.curDCM == null) continue;
+                    all.add(v.curDCM);
+                    views.add(v);
+                }
+                if (all.size() > 1) {
+                    exportImageBatchAll(all, views, format, exts[0], title);
+                    return;
+                }
+            }
+        }
+
         java.util.List<DicomPix> list = (view.dcmPixList != null && !view.dcmPixList.isEmpty())
                 ? view.dcmPixList
                 : java.util.Collections.singletonList(view.curDCM);
         String ext = exts[0];
 
+        // 単一ビュー内で複数フレームを持つ場合: フォルダ一括出力の確認ダイアログを提示
+        // (views は全て同じ active view)
         if (list.size() > 1) {
             int choice = JOptionPane.showConfirmDialog(BrowserController.this,
                     String.format(LanguageManager.get("export.all.frames",
                             "This series has %d frames. Export all frames to a folder?"), list.size()),
                     title, JOptionPane.YES_NO_OPTION);
             if (choice == JOptionPane.YES_OPTION) {
-                exportImageBatchAll(list, format, ext, title);
+                java.util.List<DCMView> views = new java.util.ArrayList<>(list.size());
+                for (int i = 0; i < list.size(); i++) views.add(view);
+                exportImageBatchAll(list, views, format, ext, title);
                 return;
             }
         }
@@ -11856,12 +16354,46 @@ public class BrowserController extends JFrame {
         if (!file.getName().toLowerCase().endsWith("." + ext)) {
             file = new java.io.File(file.getAbsolutePath() + "." + ext);
         }
-        exportImageSingle(view.curDCM, file, format, title);
+        exportImageSingle(view, view.curDCM, file, format, title, true);
     }
 
-    private void exportImageSingle(DicomPix pix, java.io.File file, String format, String title) {
+    /**
+     * 単一画像のエクスポート。
+     *
+     * @param view       レンダリング元となる DCMView（viewers.exportCrop=ON で使用、null 可）
+     * @param pix        出力元 DicomPix
+     * @param file       出力ファイル
+     * @param format     JPEG / TIFF
+     * @param title      ダイアログタイトル
+     * @param showMessage 完了ダイアログと viewers.exportOpen による自動開ファイルを有効にするか
+     *                   (バッチ呼び出し元では false にして最終一括ダイアログに集約する)
+     */
+    private void exportImageSingle(DCMView view, DicomPix pix, java.io.File file, String format, String title,
+            boolean showMessage) {
         try {
-            java.awt.image.BufferedImage img = pix.getBufferedImage();
+            boolean crop = com.oculus.jj.config.AppPreferences.getBool("viewers.exportCrop", true);
+            java.awt.image.BufferedImage img = null;
+            // viewers.exportCrop = ON かつ view がある場合: 表示状態（ROI・アノテーション・WL/WW・融合）を反映した
+            // 画像サイズでレンダリング (HOROS "Automatically crop the view to the image area")
+            if (crop && view != null) {
+                // pix が現在のフレームと異なる場合は一時切り替えてレンダリング（同一viewの複数フレーム出力時）
+                int idx = (view.dcmPixList != null) ? view.dcmPixList.indexOf(pix) : -1;
+                int prevIdx = view.getCurImage();
+                if (idx >= 0 && idx != prevIdx) {
+                    view.setIndex(idx);
+                }
+                try {
+                    img = renderViewToBufferedImage(view, pix);
+                } finally {
+                    if (idx >= 0 && idx != prevIdx) {
+                        view.setIndex(prevIdx);
+                    }
+                    view.repaint();
+                }
+            }
+            if (img == null) {
+                img = pix.getBufferedImage();
+            }
             if (img == null) {
                 JOptionPane.showMessageDialog(BrowserController.this,
                         LanguageManager.get("export.no.image", "No image data available"),
@@ -11876,9 +16408,23 @@ public class BrowserController extends JFrame {
                 img = rgb;
             }
             javax.imageio.ImageIO.write(img, format, file);
-            JOptionPane.showMessageDialog(BrowserController.this,
-                    LanguageManager.get("export.saved", "Exported to:") + "\n" + file.getAbsolutePath(),
-                    title, JOptionPane.INFORMATION_MESSAGE);
+            if (showMessage) {
+                JOptionPane.showMessageDialog(BrowserController.this,
+                        LanguageManager.get("export.saved", "Exported to:") + "\n" + file.getAbsolutePath(),
+                        title, JOptionPane.INFORMATION_MESSAGE);
+                // HOROS-20240407: "Automatically open the exported images after exporting"
+                // (Preferences → Viewers → Export → open-after-export)
+                if (com.oculus.jj.config.AppPreferences.getBool("viewers.exportOpen", true)) {
+                    try {
+                        java.awt.Desktop desktop = java.awt.Desktop.getDesktop();
+                        if (desktop.isDesktopSupported()) {
+                            desktop.open(file);
+                        }
+                    } catch (Exception ex2) {
+                        System.err.println("[Export] open-after-export failed: " + ex2.getMessage());
+                    }
+                }
+            }
         } catch (java.io.IOException ex) {
             JOptionPane.showMessageDialog(BrowserController.this,
                     LanguageManager.get("export.failed", "Export failed:") + " " + ex.getMessage(),
@@ -11886,7 +16432,15 @@ public class BrowserController extends JFrame {
         }
     }
 
-    private void exportImageBatchAll(java.util.List<DicomPix> list, String format, String ext, String title) {
+    /**
+     * 複数画像の一括エクスポート。
+     *
+     * @param list   出力対象 DicomPix リスト
+     * @param views  各 DicomPix に対応する DCMView リスト（同一長、null 要素可）。
+     *               viewers.exportCrop=ON の場合、views[i] を用いてレンダリングする。
+     */
+    private void exportImageBatchAll(java.util.List<DicomPix> list, java.util.List<DCMView> views,
+            String format, String ext, String title) {
         javax.swing.JFileChooser fc = new javax.swing.JFileChooser();
         fc.setDialogTitle(title);
         fc.setFileSelectionMode(javax.swing.JFileChooser.DIRECTORIES_ONLY);
@@ -11901,13 +16455,30 @@ public class BrowserController extends JFrame {
         int ok = 0;
         for (int i = 0; i < list.size(); i++) {
             java.io.File out = new java.io.File(dir, String.format("%s_%03d.%s", base, i + 1, ext));
-            exportImageSingle(list.get(i), out, format, title + " (batch)");
+            DCMView v = (views != null && i < views.size()) ? views.get(i) : null;
+            exportImageSingle(v, list.get(i), out, format, title + " (batch)", false);
             ok++;
         }
         JOptionPane.showMessageDialog(BrowserController.this,
                 String.format(LanguageManager.get("export.frames.exported", "Exported %d image(s) to:"))
                         + "\n" + dir.getAbsolutePath(),
                 title, JOptionPane.INFORMATION_MESSAGE);
+        // HOROS-20240407: open-after-export（フォルダをデフォルトアプリで開く）
+        if (com.oculus.jj.config.AppPreferences.getBool("viewers.exportOpen", true)) {
+            try {
+                java.awt.Desktop desktop = java.awt.Desktop.getDesktop();
+                if (desktop.isDesktopSupported()) {
+                    desktop.open(dir);
+                }
+            } catch (Exception ex2) {
+                System.err.println("[Export] open-after-export failed: " + ex2.getMessage());
+            }
+        }
+    }
+
+    /** 旧シグネチャ（views 未指定）のオーバーロード */
+    private void exportImageBatchAll(java.util.List<DicomPix> list, String format, String ext, String title) {
+        exportImageBatchAll(list, null, format, ext, title);
     }
 
     /** Export Raw Data dialog */
@@ -12089,6 +16660,15 @@ public class BrowserController extends JFrame {
         }
         try {
             java.nio.file.Files.write(out.toPath(), content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            // HOROS-20240407準拠: レポートはStudyに紐づく（reportURL）。
+            // 以降 convertReportToPDF / convertReportToDICOMSR / deleteReport が利用可能になる。
+            com.oculus.jj.model.DicomStudy study = activeStudy();
+            if (study != null) {
+                study.setReportURL(out.getAbsolutePath());
+                DicomDatabase db = DicomDatabase.activeLocalDatabase();
+                if (db != null)
+                    db.save();
+            }
             JOptionPane.showMessageDialog(this,
                     LanguageManager.get("report.saved", "Report saved to:") + "\n" + out.getAbsolutePath(),
                     LanguageManager.get("report.title", "Report"), JOptionPane.INFORMATION_MESSAGE);

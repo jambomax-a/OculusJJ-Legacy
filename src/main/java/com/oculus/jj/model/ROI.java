@@ -155,6 +155,8 @@ public class ROI {
     private boolean isSpline = false;
     private boolean selectable = true;
     private boolean hidden = false;
+    private boolean selected = false; // 複数選択（Select All/Deselect All 用）
+    private int groupID = -1; // HOROS: setGroupID - 選択ROIをグループ化するためのID
     private DCMView parentView = null;
 
     private boolean isEraseMode = false;
@@ -193,6 +195,8 @@ public class ROI {
 
     // HOROS: float rmean, rmax, rmin, rdev, rtotal
     private float rmean = 0, rmax = 0, rmin = 0, rdev = 0, rtotal = 0;
+    // HOROS Preferences Viewers: "Compute Skewness and Kurtosis for ROI"
+    private double rskew = 0, rkurt = 0;
     private String pixelUnit = "";
     private boolean hasStatistics = false;
 
@@ -244,6 +248,41 @@ public class ROI {
     }
 
     /**
+     * HOROS-20240407準拠: copy 相当。
+     * 選択したROIを新しいROIインスタンスとしてコピーする（伝播スラブ / 生成ROI等に使用）。
+     * 点が保持される。統計値・位置属性（name/color/thickness/opacity/...）もコピーする。
+     * groupIDはコピー先で -1 にリセットする（HOROS: isAliased=NO相当）。
+     */
+    public ROI copy() {
+        ROI c = new ROI(this.type, (float) pixelSpacingX, (float) pixelSpacingY, null);
+        if (this.points != null)
+            c.setPoints(new ArrayList<>(this.points));
+        if (this.points3D != null)
+            c.points3D = new ArrayList<>(this.points3D);
+        c.name = this.name;
+        c.color = this.color;
+        c.opacity = this.opacity;
+        c.thickness = this.thickness;
+        c.comments = this.comments;
+        c.fill = this.fill;
+        c.isSpline = this.isSpline;
+        c.locked = this.locked;
+        c.selectable = this.selectable;
+        c.hidden = this.hidden;
+        c.isEraseMode = this.isEraseMode;
+        c.closed = this.closed;
+        c.groupID = -1; // HOROS: 伝播先は新しい非エイリアス
+        // selectedフラグはコピー先では false に（元の選択状態を引き継がない）
+        c.selected = false;
+        // 座標関連
+        c.textBoxOffsetX = this.textBoxOffsetX;
+        c.textBoxOffsetY = this.textBoxOffsetY;
+        c.setSourcePix(this.sourcePix);
+        c.setParentView(this.parentView);
+        return c;
+    }
+
+    /**
      * HOROS: - (id)initWithType:(ToolMode)itype :(float)ipixelSpacing
      * :(NSPoint)iimageOrigin
      */
@@ -254,9 +293,12 @@ public class ROI {
         this.pixelSpacingY = pixelSpacingY;
 
         // HOROS-20240407: ROI color rotation
-        // 実際には設定を確認するが、ここでは常に回転させる
-        this.color = colorRotationTable[globalColorRotationState % colorRotationTable.length];
-        globalColorRotationState++;
+        // Preferences → Viewers → "ROI color rotation" (viewers.roiColorRotation, 既定 true)
+        // OFF 時はデフォルト色 (YELLOW) を維持、ON 時は回転テーブルから順に採色
+        if (com.oculus.jj.config.AppPreferences.getBool("viewers.roiColorRotation", true)) {
+            this.color = colorRotationTable[globalColorRotationState % colorRotationTable.length];
+            globalColorRotationState++;
+        }
 
         if (type == DCMView.ToolMode.tText) {
             this.name = "Double-Click to edit";
@@ -524,11 +566,13 @@ public class ROI {
 
         // フォントサイズを調整 (Horizontal: thickness slider usually affects font size in some
         // tools)
-        float fontSize = (float) (12.0 / currentScale);
+        // HOROS準拠: Increase/Decrease Font Size メニューによる倍率 (AppPreferences.getRoiFontScale)
+        float fontScale = (float) com.oculus.jj.config.AppPreferences.getRoiFontScale();
+        float fontSize = (float) (12.0 * fontScale / currentScale);
         if (type == DCMView.ToolMode.tText) {
             // Text ROI: Horos uses 12.0 + thickness * 2.0 (but adjusted for Java coordinate
             // system)
-            fontSize = (float) ((12.0f + thickness * 2.0f) / currentScale);
+            fontSize = (float) ((12.0f + thickness * 2.0f) * fontScale / currentScale);
         }
         g2d.setFont(originalFont.deriveFont(fontSize));
 
@@ -1676,6 +1720,14 @@ public class ROI {
         this.locked = locked;
     }
 
+    public boolean isSelected() {
+        return selected;
+    }
+
+    public void setSelected(boolean selected) {
+        this.selected = selected;
+    }
+
     public boolean isHidden() {
         return hidden;
     }
@@ -1690,6 +1742,14 @@ public class ROI {
 
     public void setSelectable(boolean selectable) {
         this.selectable = selectable;
+    }
+
+    public int getGroupID() {
+        return groupID;
+    }
+
+    public void setGroupID(int groupID) {
+        this.groupID = groupID;
     }
 
     public Rectangle getRect() {
@@ -1864,6 +1924,21 @@ public class ROI {
         return rdev;
     }
 
+    /** 歪度（skewness, 標準化3階積矩） */
+    public double getSkewness() {
+        return rskew;
+    }
+
+    /** 尖度（kurtosis, 標準化4階積矩） */
+    public double getKurtosis() {
+        return rkurt;
+    }
+
+    public void setSkewKurt(double skew, double kurt) {
+        this.rskew = skew;
+        this.rkurt = kurt;
+    }
+
     public double getArea() {
         if (type == DCMView.ToolMode.tAxis && points.size() >= 4) {
             double len1 = calculateDistanceBetween(points.get(0), points.get(1));
@@ -1931,6 +2006,17 @@ public class ROI {
     public void updateStatistics() {
         // 本来はピクセルデータから計算するが、ここではプレースホルダ
         // DCMView側で計算してsetStatisticsが呼ばれることを前提とする
+    }
+
+    /**
+     * HOROS Preferences Viewers: "Compute Skewness and Kurtosis for ROI"
+     * 設定が有効で統計が得られている場合、textualBoxLine6 に SKEW/KURT 行を付加する。
+     */
+    private void appendSkewKurt() {
+        if (hasStatistics && getStDev() > 0
+                && com.oculus.jj.config.AppPreferences.getBool("viewers.skewKurt", false)) {
+            textualBoxLine6 = String.format("SKEW: %.3f KURT: %.2f", getSkewness(), getKurtosis());
+        }
     }
 
     private String formatLength(double lengthInCm) {
@@ -2041,6 +2127,7 @@ public class ROI {
                     textualBoxLine3 = String.format("Mean: %.2f SD: %.2f", getMean(), getStDev());
                     textualBoxLine4 = String.format("Min: %.1f Max: %.1f", getMin(), getMax());
                     textualBoxLine5 = String.format("Perim: %s", formatLength(getPerimeter() / 10.0));
+                    appendSkewKurt();
                 } else {
                     textualBoxLine3 = String.format("Perim: %s", formatLength(getPerimeter() / 10.0));
                 }
@@ -2058,6 +2145,7 @@ public class ROI {
                 double width = rect.width * pixelSpacingX / 10.0;
                 double height = rect.height * pixelSpacingY / 10.0;
                 textualBoxLine5 = String.format("Size: %s x %s", formatLength(width), formatLength(height));
+                appendSkewKurt();
                 break;
 
             case tAngle:

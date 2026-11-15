@@ -1,9 +1,70 @@
 # OculusJJ HOROS Java Port - 実装状況サマリー
 
-> **更新日:** 2026-08-19 (2D畳み込みフィルタ実装済みの反映) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)  
-> **Javaソースファイル数:** 113 classes (`src/main/java/`)  
-> **HOROS-20240407参照ソース:** 337 .m, 1088 .h, 205 .mm (Objective-C/Cocoa)  
+> **更新日:** 2026-11-05 (ローカル優先・クラウド選択式LLM草稿支援を追加) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
+> **Javaソースファイル数:** 122 classes (`src/main/java/`)
+> **HOROS-20240407参照ソース:** 337 .m, 1088 .h, 205 .mm (Objective-C/Cocoa)
 > **依存関係:** dcm4che-core 5.34.1 / LWJGL 3.2.3 / SQLite JDBC 3.44.1
+
+## [2026-11-05 更新] — ローカル優先LLM草稿支援
+
+- `AITextClient.java`: Java `HttpClient` + Jackson でローカル Ollama (`/api/chat`) と OpenAI互換 (`/chat/completions`) をサポート。既定は `http://localhost:11434` / `qwen2.5:7b`。リモートHTTPは拒否し、クラウド接続はHTTPSのみ。
+- `PreferencesController`: AI Assistant pane でプロバイダー、エンドポイント、モデルを設定。APIキーは設定/XMLへ保存せず、クラウド利用時は `OCULUSJJ_LLM_API_KEY` 環境変数から取得。
+- `AIReportDraftDialog`: File > Report > Draft report with AI... から手入力メモの草稿を生成。DICOMメタデータや画像は自動添付しない。クラウド利用時は送信先と入力メモをリクエストごとに表示して確認。出力は編集可能で、診断ではなく確認必須の文章作成支援として扱う。
+- `AITextClientTest`: Ollama/OpenAI互換のリクエスト形式・Bearer認証・非TLS外部URL拒否を検証。
+- **区別**: 既存のGrow Region / Set Pixel Valuesは閾値等による対話的領域成長処理であり、ML推論や外部LLM連携ではない。今回のLLM草稿支援とも別機能。
+
+---
+
+## [2026-11-03 更新9] — Preferences 残ランタイム連携（Export 3項目 + Hanging Protocols）
+
+> HOROS 実機 Preferences の「未連携」項目（`docs/Preferences-Diff.md` Phase 1 Viewers 残 + Phase 2 Protocols）を順次実装。
+
+### 1. Export 連携3機能（HOROS Preferences → Viewers → Export）
+
+| 項目 | 設定キー | 実装内容 |
+|---|---|---|
+| crop-on-export | `viewers.exportCrop` (既定 true) | `BrowserController.exportImageSingle(DCMView, DicomPix, ...)` にシグネチャ変更。ON かつ view がある場合は `renderViewToBufferedImage(view, pix)`（ROI・アノテーション・WL/WW・融合を含む描画状態）で出力。同一 view の複数フレーム出力時は `setIndex` を一時切り替えてレンダリング。OFF 時は従来の `pix.getBufferedImage()`（元 DICOM フレームサイズ）。 |
+| tiled-view export | `viewers.exportTiled` (既定 true) | `exportImageBatch` 入口で `ViewerController.getDisplayed2DViewers()` を取得、複数ビュー表示中は全ビューの current frame + 対応 DCMView を一括で `exportImageBatchAll(list, views, ...)` に渡す。 |
+| open-after-export | `viewers.exportOpen` (既定 true) | エクスポート完了ダイアログ表示後、`java.awt.Desktop.open(file/directory)` でデフォルトアプリを起動。バッチ経路ではフォルダ、単体ではファイルを指定。 |
+
+**変更ファイル**: `BrowserController.java`
+- `exportImageBatch` / `exportImageSingle` / `exportImageBatchAll` を新シグネチャにリファクタ（旧シグネチャは `views=null` 経由のオーバーロードとして維持）
+- `sendMail` の `exportImageSingle` 呼び出しも新シグネチャに対応
+
+### 2. Hanging Protocols（HOROS WindowLayoutManager + BrowserController 7096-7492行目 相当）
+
+| ファイル | 変更内容 |
+|---|---|
+| **`HangingProtocolManager.java`** (新規, ~280行) | HOROS `WindowLayoutManager` 相当の静的マネージャ。`Protocol`（description/rows/cols/imageRows/imageCols/sync/propagate/wlwwPreset）データクラス。`parseProtocolRows()` — `hanging.protocolRows` TSV パース（7列: description, windowsTiling, imageTiling, prevStudy, sync, propagate, wlww）。`resolve(modality, studyName)` — description の case-insensitive 部分一致でプロトコル行選択（HOROS `hangingProtocolForModality:description:` 217行目相当）。`decodeTiling("2x2")` — WindowsTiling/ImageTiling 文字列解码。`sortSeriesByOrder(series, orderSpec, ignoreCase)` — カンマ区切り部分一致語句による series 並び替え（HOROS 7143-7180行目相当）。`findComparativeStudies(...)` — 同一患者の過去の study を acquisition date 基準で検索、sameModality/sameDescription フィルタ。`assignSeriesToWindows(...)` — cells 数（rows×cols）への series 割り当て、超過時末尾切り捨て、不足時 `hanging.repeatSeries` で循環複製。 |
+| `BrowserController.java` | `databaseOpenStudy(Object)` の Study 分岐を `openStudyWithHangingProtocol(item)` に接続。`openStudyWithHangingProtocol` — HOROS `databaseOpenStudy:withProtocol:` (7096-7492行目) 移植: protocol 解決 → Comparative 検索（`hanging.previousDisplayMode` 0/1 で有効、2 で無効）→ series 割り当て → `openViewerForSeries` で 1 series 1 viewer 開窓 → `applyHangingProtocolWLWW(preset)` で全 viewer に `DCMView.applyWLPreset` → `ViewerController.tileWindows(rows, cols)` で統一タイルリング（`invokeLater`）。**ImageTiling**: 各 viewer の `DCMView.imageRows/imageCols/imageTilingEnabled` をプロトコルの `imageRows`/`imageCols` に設定し、`DCMView.paintComponent` で grid 描画。`DCMView.syncro`/`propagateSettings` 静的フラグも反映。`openViewerForSeries(series, suppressTiling)` オーバーロード追加。 |
+| `ViewerController.java` | `tileWindows(int fixedRows, int fixedCols)` オーバーロード追加 — Hanging Protocol 指定のグリッドで配置。不足 cell 数は cols 方向へ拡張。共通ルーチン `tileWindowsAt` に抽出。`getInhibitTiling()` ゲッター追加。 |
+| `DCMView.java` | `imageRows`/`imageCols`/`imageTilingEnabled` フィールド追加。`paintComponent` リファクタ: `drawSingleImage()`（従来ロジック）と `drawImageTiling()`（grid 描画）に分離。ImageTiling 有効時は `imageRows × imageCols` グリッドで複数フレームをタイル配置描画。ROI/セグメント/同期ラインは各セル内で描画。 |
+
+**i18n**: 既存 `prefs.proto.*` キー（19キー en/ja 両方）を UI でそのまま使用。エラー/ステータス系は `System.err` に出力（UI ダイアログはHOROSと同様、静粛に動作）。
+
+**テスト**: `HangingProtocolManagerTest.java` (新規, 9件)
+- `decodeTiling` — 標準グリッド(2x2/1x3/3x3/4x2/1x1) + 不正入力(null/空白/x2/2x/abc/0x0/-1x2)
+- `resolve` — studyName 部分一致でプロトコル行選択 + 一致しない場合は先頭行 + case-insensitive
+- `sortSeriesByOrder` — HOROS MG デフォルト "R CC,L CC,R MLO,L MLO" 順 + case-insensitive + 未マッチ末尾
+- `parseProtocolRows` — TSV パース + 空白時は Default フォールバック
+
+### 検証
+- `./gradlew compileJava` — BUILD SUCCESSFUL
+- `./gradlew test` — 全テスト合格（HangingProtocolManagerTest 9件 / DicomPixTest 11件 / DicomDatabaseTest 1件 / DicomDirectoryUtilsTest 2件 / WebServerServiceTest 1件）
+
+### 残タスク（次フェーズ候補）
+- `viewers.keepClutBars`（CLUT Bar retention）— 前提の CLUT Bar 描画本体が未実装のため、CLUT Bar 機能実装時に併せて接続
+- `DicomView` の `Liver` / `Mediastinum` WL/WW プリセット値（HOROS `WLWW3` 相当、現在は `applyWLPreset` の既定値にフォールバック）
+
+### [2026-11-05 更新] — Hanging Protocol Comparative 詳細表示（`hanging.previousSeriesMode` 対応）
+
+| 項目 | 実装内容 |
+|------|----------|
+| **`HangingProtocolManager.getComparativeSeries()`** (新規) | Comparative study から取得する series 数を `previousSeriesMode` に従って制御。mode=0（1 series per previous study）では最優先 series のみを1件、mode=1（all series per previous study）では全 series を取得。SeriesOrder による並び替えも適用。 |
+| **`HangingProtocolManager.assignSeriesToWindows()`** | `previousSeriesMode` パラメータを追加。Comparative の各 series を `getComparativeSeries()` で取得し、seriesOrder / ignoreCase で並び替え後に割り当て。 |
+| **`BrowserController.openStudyWithHangingProtocol()`** | `hanging.previousSeriesMode` 設定を読み取り、`assignSeriesToWindows()` に渡す。 |
+
+**検証**: `./gradlew compileJava` / `./gradlew test` 全合格
 
 ---
 
@@ -16,9 +77,9 @@
 | **P2: メニューアクション配線** | ✅ **完了** | File/View/Tools/Analysis全アクション接続済み。Navigator Panel（スライストリップ）/ 3D Position Panel も実装済 |
 | **P3: ツールバー** | ✅ **完了** | Search/ModalityFilter/TimeInterval/Subtraction/Status Display 全実装 |
 | **P4: 画像処理・分析** | ✅ **完了** | Shutter tool/Movie再生/PACS Query Settings✅。Brush Morphological ops(Dilate/Erode)、Fusion Blending配線、Report生成 全実装 |
-| **P5: GPU/Optimization** | ✅ **GPU Volume Rendering 実装済** | LWJGL 3.2.3: MIP/VR(レイマーチ)/Isosurface 3モード・Transfer Function・Phong照明・ステレオ・CPUフォールバック。残: VRAM最適化 / AI連携 |
+| **P5: GPU/Optimization** | ✅ **完了** | LWJGL 3.2.3: MIP/VR(レイマーチ)/Isosurface 3モード・Transfer Function・Phong照明・ステレオ・CPUフォールバック。VRAM最適化（Mipmap＋VRAM検出・HOROS準拠警告）＋分析（Grow Region 領域成長3種・Set Pixel Values・2D連動オーバーレイ）実装済 |
 
-### 進捗率：約94%（113 Javaファイル中、DICOMパーサー基盤＋Navigator Model＋Navigator Window＋GPU Volume Rendering＋2Dメニュー全項目(SUV/校正/融合/伝播)＋ツールバー Annotations Panel＋Key Image → DICOM SC出力 完了）
+### 進捗率：約98.5%（122 Javaファイル中、DICOMパーサー基盤＋Navigator Model＋Navigator Window＋GPU Volume Rendering＋VRAM最適化＋2Dメニュー全項目(SUV/校正/融合/伝播)＋ツールバー Annotations Panel＋Key Image → DICOM SC出力＋分析(Grow Region/Set Pixel Values/2D連動)＋Export 連携3項目(crop/tiled/open-after)＋Hanging Protocols(解決/series割り当て/Comparative/統一タイルリング) 完了）
 
 ---
 
@@ -274,7 +335,7 @@
 | 画像操作 | ~~Shutter tool~~ ✅実装済み / Full-screen mode | — | 中 |
 | Fusion | ~~Blending slider/mode, mergeFusedImages~~ ✅実装済（Toolbar Fusion→`FusionControlsPanel`） | — | 中 |
 | Key Image | ~~captureAndSetKeyImage → DICOM SC出力~~ ✅実装済（描画キャプチャ + `exportKeyImagesAsDICOM`） | `captureAndSetKeyImage:` / `exportROIAndKeyImagesAsDICOMSeries:` (BrowserController.m:17815, DicomImage.m:1266, DCMView.m:11115) | 中 |
-| Report | ~~PDF生成・DICOM SR変換~~ ✅HTMLレポート生成実装済（`generateReport`） | — | 中 |
+| Report | ~~レポート生成/削除/PDF/DICOM SR~~ ✅全実装済（`generateReport` / `deleteReport` / `convertReportToPDF` / `convertReportToDICOMSR`） | `generateReport:` / `deleteReport:` / `convertReportToPDF:` / `convertReportToDICOMSR:` (BrowserController.m) | 低 |
 | Print | ~~Print slider~~ ✅実装済（`showPrintDialog()`、現在/全スライス/範囲+間隔、AWT PrinterJobでOSプリント） / ~~12-bit display~~ ✅実装済（dormantフラグ+メニュートグル、HOROS準拠：canDisplay12Bit=NOデフォルト） | `imageArithmeticSubtraction` 系 (AppController.m) | 低 |
 
 ### ✅ P3.5: 2D Viewer メニュー（完了）
@@ -319,8 +380,9 @@
 | CPUレイキャストフォールバック | ✅ 実装済 | `CPURaycastRenderer.java`（GPUコンテキスト失敗時） |
 | ステレオ表示 | ✅ 実装済 | 単眼L/R / バッファーステレオ |
 | WW/WL・クリッピング・方位ボックス | ✅ 実装済 | Orientation Cube (A/P/S/I/R/L) |
-| VRAM最適化（OpenGL textures to VRAM） | 📋 計画 | ボリュームデータ永駐テクスチャ化・Mipmap等 |
-| AI画像分析連携 | 📋 計画 | 未着手 |
+| VRAM最適化（OpenGL textures to VRAM） | ✅ 実装済 | ボリューム/勾配テクスチャは VRAM に永駐し再利用（`volumeNeedsReupload` dirty-flag で再転送のみ）。POT ボリュームには Mipmap 生成 + trilinear（`GL_LINEAR_MIPMAP_LINEAR`、失敗時 LINEAR フォールバック）。HOROS準拠 VRAM 検出（`GpuVramInfo.java`: Linux /sys/class/drm、Windows wmic/PowerShell、macOS system_profiler）+ 低VRAM(<1GB)警告 / ボリューム超過警告（HOROS `VRView.mm:1020,6310` 相当、1回のみ・i18n `vr3d.vram.*`） |
+| 領域成長・HU値操作（HOROS: Grow Region / Set Pixel Values） | ✅ 実装済 | `model/SegmentationEngine.java`（Threshold区間 / Neighborhood半径 / Confidence倍率の対話的領域成長＋平滑化近似、純Java）+ `Viewer3DController.showAnalysisDialog()` + 2D連動オーバーレイ。**AI/ML推論ではない**。 |
+| 外部LLM草稿支援 | ✅ 基盤・草稿UI実装済 | `ai/AITextClient.java`（ローカルOllama既定、任意のHTTPS OpenAI互換API）+ Preferences設定 + Reportメニュー草稿ダイアログ。メモは手入力のみ、クラウド送信は毎回確認、APIキーは環境変数管理。 |
 
 ---
 
@@ -353,6 +415,10 @@
 ---
 
 ## 最終更新日
+
+**2026-10-22** — P5 分析機能（HOROS Grow Region / Set Pixel Values 準拠）実装済: `model/SegmentationEngine.java`（HOROS `ITKSegmentation3D.mm` 相当の3D領域成長: Threshold区間/Neighborhood半径/Confidence倍率、反復dilate方式・純Java、＋平滑化近似（itkCurvatureFlowImageFilter相当）、inside/outside HU上書き（roiSetPixels相当））。`Viewer3DController.showAnalysisDialog()`（3Dツールバー「Analysis」ボタン、3Dビュー上シードピッキング、2D連動半透明オーバーレイ、revert対応）。`DicomPix.setSegOverlay/getSegOverlayImage/hasSegOverlay/clearSegOverlay` ＋ `DCMView.paintComponent` にオーバーレイ描画パス追加。i18n `analysis.*` / `vr.analysis` 両ファイル。
+
+**2026-10-22** — P5 VRAM最適化 実装済: (1) ボリューム/勾配テクスチャの VRAM 永駐＋dirty-flag による選択的再転送（既存）の確認、(2) POT ボリュームに Mipmap 生成 + trilinear サプリング（`GLViewer3D.uploadVolume()`、失敗時 LINEAR フォールバック）、(3) HOROS準拠 VRAM 検出・警告（新 `util/GpuVramInfo.java`: Linux /sys/class/drm・Windows wmic/PowerShell・macOS system_profiler で VRAM/レンダラー名を検出、<1GB 時とボリューム超過時に HOROS `VRView.mm:1020,6310` 相当の警告を 1 回のみ表示。`Viewer3DController.activateGPUMode()` 配線、i18n `vr3d.vram.*` 両ファイル追加）
 
 **2026-08-22** — P3 Key Image: `captureAndSetKeyImage` をHOROS準拠（描画ビュー+アノテーションの8bit RGBキャプチャ → 本物の DICOM SC オブジェクト: SOP `1.2.840.10008.5.1.4.1.1.7` / Modality=SC）に書き換え + 2Dメニュー「キー画像をDICOM SCシリーズとして書き出す」（`exportKeyImagesAsDICOM`、HOROS `exportROIAndKeyImagesAsDICOMSeries:` 相当、全表示ビューアのキー画像一括出力）。i18n `key.image.*` / `export.sc.*` 追加（進捗率 約93% → 約94%）
 
@@ -418,3 +484,222 @@
 | 未実装機能リスト | HOROS参照付き全機能ギャップ一覧 | `docs/OLD/UNIMPLEMENTED-FEATURES-LIST.md` (2025-12-10) |
 
 **2026-07-30** — ドキュメント最適化完了
+
+
+---
+
+## [2026-10-25 更新] — P-C 減算（Subtraction）／ P-B ROI群 実装
+
+### P-C 減算（HOROS: subCtrlOnOff / subCtrlNewMask / subSharpen / subCtrlOffset / subCtrlSliders / subSumSlider）
+- **DicomPix.java**
+  - `subtractWithMask(DicomPix mask, int offX, int offY)` — マスク引算（8方向シフト・0..65535クランプ）
+  - `applySharpen5x5()` — HOROS「Sharpen 5x5」カーネル
+  - `getOriginalShortData()` / `restoreOriginalShortData()` / `clearOriginalShortDataBackup()` — 引算OFF時の復元
+  - `subtractionEnabled` フラグ
+- **BrowserController.java** — 2D Viewerメニューに「減算」サブメニュー
+  - 減算（トグル・ON時WL=128/WW=256）／マスク作成／シャープ化
+  - ピクセルシフト NE/N/NW/W/なし/E/SW/S/SE（8方向再引算）
+  - コントラスト↓/標準/↑、明るさ↓/標準/↑、足し算↓/なし/↑
+
+### P-B ROI群（HOROS準拠）
+- **ROI.java**
+  - `groupID` フィールド＋ゲッター/セッター（HOROS: setGroupID）
+  - `copy()` — 伝播・生成ROI用のROIコピー（isAliased=NO相当）
+- **DCMView.java**
+  - `collectGroupedROIs()` — 同groupIDのROI収集
+  - ドラッグでグループ化ROIを共同移動（開始点保持・delta適用・統計再計算・保存）
+- **BrowserController.java**
+  - `groupSelectedROIs` / `ungroupSelectedROIs` — 選択ROIのグループ化/解除（timestamp ID）
+  - `roiPropagateSetup` — 全フレームへのROI伝播
+  - `roiPropagateSlab` — スラブ範囲（スライス厚/ピクセル間隔から推定）への伝播
+  - `roiVolume`(tag=1) / `generateMissingROIs()` — 欠損スライスへの生成ROI（線形補間・`morphing generated`マーカ）
+  - `roiDeleteGeneratedROIs` — `morphing generated`コメントのROI削除
+  - `convertBrushPolygon` — ブラッシュ→ポリゴン（凸包）／ポリゴン→ブラッシュ（辺密化）
+  - `mergeBrushROI` — 選択ブラシROIの点結合
+- **i18n** — messages_en/ja.properties に 減算・ROI群関連キー追加
+
+### 未実装のまま（プレースホルダ）
+- `createLayerROIFromSelectedROI`（HOROS: texture/レイヤーROI・複雑）
+- `segmentationTest`（Grow Region 2D/3D・Viewer3DController委譲・案内表示）
+- 4D Propagate（roiPropagateSetupの4D軸対応）
+
+
+---
+
+## [2026-10-25 更新2] — P-E ウィンドウ状態・タイルリング
+
+### 修正: Resize Window（HOROS準拠）
+- 旧実装: ウィンドウ幅を画面の%でリサイズ（HOROSと異なる挙動）
+- 新実装: `resizeWindowToScale(int tag)` — HOROS DCMView.m:13321準拠の**画像ズーム倍率**
+  - 25% / 50% / 100% / 200% / 300%: `DCMView.setScaleValue(scale)`
+  - iPod Video: 320px基準のフィットスケール（幅/高さ比率の小さい方を採用）
+
+### 追加: Bring All to Front（HOROS: arrangeInFront:）
+- `bringAllToFront()` — 全可視ウィンドウを前面に
+- Windowメニューに項目追加（既存のi18nキー`menu_window_bring_all_to_front`利用）
+
+### タイルリング
+- `ViewerController.tileWindows()` / `tile3DWindows()` は既存の実装をそのまま利用（スクエアグリッド配置）
+
+**コンパイル成功** ✅
+**コンパイル成功** ✅
+
+---
+
+
+
+---
+
+## [2026-10-25 更新3] — P-D データベース管理
+
+### 実装した空ハンドラ（HOROS: BrowserController.m）
+| メニュー項目 | HOROS相当 | 実装内容 |
+|---|---|---|
+| **New Database Folder...** | `createDatabaseFolder:` (1860行) | フォルダ選択→名前入力→`OSIRIX_DATA_DIR_NAME`付きフォルダ作成 |
+| **Open Database Folder...** | `openDatabase:` (1843行) | フォルダ選択→`DicomDatabase.databaseAtPath()`→`setActiveLocalDatabase` |
+| **Create default albums...** | `defaultAlbums:` (1379行) | Favorites / Recently Used / Screen Captures を重複チェック付きで作成・保存・一覧更新 |
+| **Rebuild SQL Index File...** | `rebuildSQLFile:` (2530行) | 確認ダイアログ→`DicomDatabase.save()` |
+| **Rebuild Selected Thumbnails** | `rebuildThumbnails:` (9985行) | `DicomPix.invalidateThumbnail()`（新規追加）で全サムネイルを無効化 |
+| **Page Setup...** | (xib 381行) | `java.awt.print.PrinterJob.printDialog()` |
+| **Add an album / smart album** | `addAlbum:`/`addSmartAlbum:` | 名前（＋smartはpredicate）入力→`DicomAlbum`作成→`save()` |
+| **Save albums... / Import albums...** | `saveAlbums:`(10811)/`addAlbums:`(10834) | HOROS互換 plist `.albums` を保存/読込（JSONと旧行形式も読込可） |
+| **Delete selected album** | `removeAlbum:` | `DicomDatabase.removeAlbum(target)`＋SQLite保存、Database項目は削除不可 |
+
+### 新規追加API
+- `DicomPix.invalidateThumbnail()` — サムネイルキャッシュ無効化（再構築用）
+
+### i18n
+- `db.new_folder.*` / `db.open.*` / `db.album.*` / `db.default_albums.*` / `db.rebuild_sql.*` / `db.thumbnails.*` / `db.page_setup.*` キーを en/ja 両方に追加
+
+**コンパイル成功** ✅
+
+---
+
+## [2026-10-25 更新4] — P-F レポート（Report）
+
+### 実装したハンドラ（HOROS: BrowserController.m）
+| メニュー項目 | HOROS相当 | 実装内容 |
+|---|---|---|
+| **Open report** (既存) | `generateReport:` | HTMLレポート生成→`study.setReportURL()`＋`db.save()` で後続処理と連携 |
+| **Delete report...** | `deleteReport:` (18583行) | 確認→`reportURL`ファイル削除→`setReportURL(null)`→`save()` |
+| **Convert to PDF...** | `convertReportToPDF:` (18542行) | HTML→`JEditorPane`→`PrinterJob.print()`（Windows「Microsoft Print to PDF」推奨） |
+| **Convert to DICOM SR** | `convertReportToDICOMSR:` (18494行) | dcm4che `Attributes`＋`DicomOutputStream` で STUDY REPORT (SOP 1.2.840.10008.5.1.4.1.1.88.33) を生成 |
+
+### DICOM SR の技術的メモ
+- dcm4che-core 5.34.1 (mavenLocal) には `DicomObject`/`TagFromCode`/`UIDGenerator` が**存在しない**ため、`writeSCImage` と同じ**生タグint＋`VR`＋`Attributes`**パターンに統一
+- HTML→プレーンテキストへ簡易変換（`<p>/<br>`は改行、タグ除去、エンティティ展開）
+- 埋め込む主要タグ: SOPClassUID(0x00080016) / SOPInstanceUID(0x00080018) / StudyDate / Modality="SR" / StudyDescription / PatientID / StudyInstanceUID(0x0020000D) / ReportStatusID="PRELIMINARY"(0x00400244) / ReportClassID(0x00400250) / ReportDateTime(0x00400260, VR.DT) / **ReportDetailedDescription(0x00404010, VR.UT)**
+- FileMetaInformation(0x0002xxxx)＋`writeDataset`＋`finish` で Explicit VR LittleEndian 書き出し
+
+### 新規追加API
+- `activeStudy()` — アクティブDCMViewまたはdatabaseOutline選択から`DicomStudy`を解決するヘルパー
+
+### i18n
+- `report.delete.*` / `report.pdf.*` / `report.dcm.*` キー（各 en/ja 両方）を追加
+
+**コンパイル成功** ✅
+
+---
+
+## [2026-10-27 更新5] — P-G 4D シリーズ（4D Viewer）
+
+### 実装したハンドラ（HOROS: BrowserController.m）
+| 機能 | HOROS相当 | 実装内容 |
+|---|---|---|
+| **4D判定** | `isDataVolumicIn4D:` (ViewerController.m:7271) | `isSeries4D(DicomSeries)` — 同一 width/height のフレームが **4枚以上連続** する series を 4D と判定（null 安全な Integer 比較） |
+| **Open in 4D** | `MovieViewerDICOM:` (13530行) | `movieViewerDICOM(sender)` — 選択行を `viewerDICOMInt(true, selected, null)` でアニメーション4Dビューワーとして開く |
+| **Reparse in 4D...** | `reparseIn4D:` (12576行) | `reparseIn4D(sender)` — 選択 series の 4D判定 → 成立時は `movieViewerDICOM`、非成立時は理由を案内 |
+| **Select all 4D Series** | `selectAll4DSeries:` (12581行) | `selectAll4DSeries(sender)` — アウトライン全行を走査し 4D series 行を ListSelectionModel で複数選択 |
+
+### UI配線
+- **DatabaseOutlineView 右クリックコンテキストメニュー**（`setComponentPopupMenu`）に「4Dで開く / 4Dとして再解析... / 全4Dシリーズを選択」を追加 — HOROS `initContextualMenus` (10850行) の "Open Images in 4D" / "Open Reparsed series" 相当
+- `BrowserController.add4DMenuToOutline()` — プログラム側からメニューを再注入するためのヘルパー
+- **プレビューパネル（ステータスバー）** に HOROS MainMenu.xib 3193-3213行目相当の **3D/4D ラジオボタン +「全4Dシリーズを開く」ボタン** を追加（状態は `Preview4DMode` pref に永続化、4Dモードは `movieViewerDICOM` で開く）
+
+### 技術的メモ
+- SwingX `JXTable` には `addSelectionInterval` が無い → `getSelectionModel().addSelectionInterval()` 経由（選択モードを一時 MULTI に切り替えて復元）
+- `DicomImage.getWidth()/getHeight()` は `Integer`（null 可能性）→ null 安全な int 比較
+
+### i18n
+- `menu_4d_*` / `4d.open.*` / `4d.reparse.*` / `4d.select.*` キー（en/ja 両方）を追加
+
+**コンパイル成功** ✅
+
+---
+
+## [2026-10-29 更新6] — P-H PACS（Query / Retrieve / C-STORE）
+
+### 実装した機能
+| 機能 | 実装内容 |
+|---|---|
+| **Export to DICOM Network Node** | アクティブシリーズの元 DICOM ファイルを重複除外し、送信先 `DicomNode` を選択して C-STORE SCU で送信。進捗・失敗ファイルを表示 |
+| **Query Selected Patient** | 選択中の Study/Series から Patient ID を取得し、Query/Retrieve ウィンドウの Patient ID 検索を自動実行 |
+| **Refresh PACS On-Demand Results** | Query/Retrieve ウィンドウで現在の検索条件を再実行 |
+| **Retrieve selected PACS studies** | Query/Retrieve 結果、またはブラウザ内のremote Studyを取得元ノードへC-MOVE |
+| **Add to Local DB** | Query結果からremote Study metadataを保存し、source nodeをDBに保持。ブラウザ表示と後続C-MOVEに対応 |
+| **Auto Query / Retrieve Window / Refresh** | 設定した分間隔で自動再検索（ウィンドウ非表示時も実行、Preferencesに永続化し起動時に復元） |
+| **Abort Incoming DICOM Processes** | ローカルAET宛の受信中 Association のみ確認後に abort（送信側SCUは対象外） |
+
+### 追加 API
+- `DicomService.store(DicomNode, File)` — dcm4che C-STORE SCU（SOP Class/Instance UID と元 Transfer Syntax を使用）
+- `DicomService.abortIncomingAssociations()` — `Device.listOpenAssociations()` から受信 Association を識別し中断
+- `DicomDatabase.addRemoteStudy()` — UID重複を避けてremote Study metadata/source nodeを保存。`Study.sourceNodeName`列をmigrationし、既存Studyは上書きしない
+- `QueryController.resumeSavedAutoQuery()` — 保存済み自動検索設定をBrowserController起動時に再開
+- `QueryController.setSearchTextAndQuery()` / `refreshResults()` / `retrieveSelectedResults()` — BrowserController から検索・更新・取得を呼び出す公開 API
+- `QueryController.configureAutoQuery()` — 実行状態と1〜1440分の間隔をPreferencesに保存し、Swing Timerで再検索
+
+### i18n
+- `pacs.export.*` / `pacs.query.*` / `pacs.retrieve.*` / `pacs.abort.*` / `query.auto.*` / `query.add_local.*` を en/ja 両方に追加
+
+### 制約
+- C-STORE は元 DICOM ファイルを送るため、現在の画面上の画素処理（WL/WW や焼き込み）は送信データに反映しない
+- Add to Local DB はStudy metadataのみを保存し、画像本体はC-MOVE後に取り込む
+- 実PACS/DB統合動作はWindows側で確認
+
+**コンパイル成功** ✅
+
+---
+
+## [2026-10-29 更新7] — P-I アルバム管理・永続化
+
+### 修正した不具合と追加機能
+- **アルバム削除:** `getAlbums()` はコピーを返すため、コピーの `remove()` はDBに反映されていなかった。`DicomDatabase.removeAlbum()` に変更し、削除後に一覧更新。
+- **SQLite永続化:** `save()` が Study だけを保存し、`Album` / `AlbumStudy` を保存していなかった。アルバム定義、smart predicate、Study membershipをトランザクションで保存。削除されたアルバムもDBから除去。
+- **Study追加:** 空だった `addStudies()` を実装。選択 Study / Series / Image をアルバムに追加し、Study保存後に関連テーブルへ記録。
+- **アーカイブ:** 空だった `saveAlbumsToPath/loadAlbumsFromPath` を実装。HOROS互換の plist XML `.albums` を保存・読込し、従来のJSONと行形式もインポート可能。
+- **互換 API / smart albums:** `albums()` の名前順取得、`addDefaultAlbums()` の重複防止保存、`predicateForSmartAlbumFilter()` を実装。`$TODAY/$YESTERDAY/$LASTWEEK` 等の日付マクロを RuleEngine で解決。
+- **UI:** Add selected studies to album... を追加。smart album の predicate 評価、Database/アルバム別件数計算、Create default albums と追加/削除/インポート後の保存・一覧更新を実装。
+- **i18n:** アルバムへの Study 追加と削除確認の文言を en/ja に追加。
+- **Delete selected items:** 通常アルバムからの除外、またはStudy/SeriesレコードのDB削除を選択可能にした。ファイルは保持する旨を確認表示し、Study削除では `AlbumStudy` を含むSQLトランザクションで整理。
+- **Merge Studies (Database only):** SeriesのStudy関連、AlbumStudy所属、Study/Image件数をトランザクションで統合。DICOMファイルは変更しないため、元Study Instance UIDの再取り込み時には分離される可能性を確認表示。
+
+### 保留
+- DB削除後も元DICOMファイルはディスクに残す仕様。OS Trash への移動・ファイル物理削除は未実装。
+
+### 検証
+- `./gradlew compileJava` 成功
+- SQLite再起動を含む動作確認/PACSと同様の実環境テストは未実施（後続テスト対象）
+
+**コンパイル成功** ✅
+
+---
+
+## [2026-10-29 更新8] — 2D Viewerメニュー順序
+
+- 共有スクリーンショットの並びに合わせ、Series List / BW-RGB / Reset-Revert / Scale-Sort-Orientation / Calibrate・3D・Navigator / DICOM操作 / Propagate・Sync / Key Image / Subtraction / Annotations / WL&WW / CLUT / CLUT Bar / Opacity / Convolution の順に再構成。
+- Series List は既存サムネイルパネルの表示設定、Annotations はROIパネルへ接続。
+- CLUT Barと「平行面のみズーム伝播」は実挙動が未実装のため、項目位置のみ合わせて無効表示。
+- 追加機能（Apply Window Protocol、Resample、12-bit、Workspace）は基準項目の後に配置。
+
+**コンパイル成功** ✅
+
+---
+
+## [2026-11-14 更新] — Query/Retrieve 全件検索警告
+
+- **HOROS準拠**: HOROS/OsiriX（`QueryController.mm` の「No query parameters provided. The query may take a long time.」）と同様、検索テキスト・日付条件・モダリティ条件がどれも指定されていない全件C-FIND実行前に確認ダイアログ（続行/キャンセル）を表示するように変更。
+- `QueryController.confirmBlankQuery()` を追加し、`performQuery()` 冒頭で条件判定（検索テキスト空 + Any date + モダリティ未チェック）。
+- 自動更新タイマー実行中（`automaticQueryInProgress`）はHOROSの `showError=NO` パスと同様に確認なしで実行。
+- **i18n:** `query.blank.confirm` を en/ja の両 properties に追加。
+
+**コンパイル成功** ✅

@@ -154,9 +154,20 @@ public class DicomDatabase {
         // HOROS-20240407準拠: データベースからデータを読み込む
         loadFromDatabase();
 
+        String patientUidMigrationKey = patientUidMigrationKey(this.dataBaseDirPath);
+        if (!com.oculus.jj.config.AppPreferences.getBool(patientUidMigrationKey, false)
+                && recomputePatientUIDsInContext(this)) {
+            com.oculus.jj.config.AppPreferences.setBool(patientUidMigrationKey, true);
+        }
+
         // HOROS-20240407準拠: アルバムが空の場合はデフォルトアルバムを作成
         if (albums.isEmpty()) {
             createDefaultAlbums();
+            save();
+        }
+        if (com.oculus.jj.config.AppPreferences.getBool("database.autoCleanEnabled", false)
+                || com.oculus.jj.config.AppPreferences.getBool("database.deleteEntireAtStartup", false)) {
+            runDatabaseAutoCleaning(true);
         }
     }
 
@@ -203,7 +214,32 @@ public class DicomDatabase {
     /**
      * コンテキスト内の患者UIDを再計算
      */
-    public static void recomputePatientUIDsInContext(Object context) {
+    public static boolean recomputePatientUIDsInContext(Object context) {
+        DicomDatabase db = context instanceof DicomDatabase ? (DicomDatabase) context : activeLocalDatabase();
+        if (db == null) return false;
+        synchronized (db.studies) {
+            for (DicomStudy study : db.studies) {
+                if (study == null) continue;
+                Date birthDate = study.getDateOfBirth() == null ? null
+                        : Date.from(study.getDateOfBirth().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant());
+                study.setPatientUID(db.calculatePatientUID(study.getPatientName(), study.getPatientID(), birthDate));
+            }
+            boolean saved = db.save();
+            if (saved) db.notifyDatabaseChanged();
+            return saved;
+        }
+    }
+
+    private static String patientUidMigrationKey(String path) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(String.valueOf(path).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder key = new StringBuilder("database.patientUIDSchema.v2.");
+            for (int i = 0; i < 8; i++) key.append(String.format(java.util.Locale.ROOT, "%02x", digest[i]));
+            return key.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is unavailable", e);
+        }
     }
 
     /**
@@ -362,6 +398,42 @@ public class DicomDatabase {
         return null;
     }
 
+    public DicomImage findImageByUIDs(String studyUID, String seriesUID, String sopInstanceUID) {
+        if (studyUID == null || seriesUID == null || sopInstanceUID == null) return null;
+        DicomStudy study = getStudyByUID(studyUID);
+        if (study == null || study.isDistant()) return null;
+        DicomSeries series = study.getSeriesByUID(seriesUID);
+        if (series == null) return null;
+        loadImagesForSeriesIfNeeded(series);
+        if (series.getImages() == null) return null;
+        for (DicomImage image : series.getImages()) {
+            if (image != null && sopInstanceUID.equals(image.getSopInstanceUID())) return image;
+        }
+        return null;
+    }
+
+    public boolean addRemoteStudy(DicomStudy remoteStudy) {
+        if (remoteStudy == null || remoteStudy.getStudyInstanceUID() == null
+                || remoteStudy.getStudyInstanceUID().trim().isEmpty() || remoteStudy.getSourceNodeName() == null
+                || remoteStudy.getSourceNodeName().trim().isEmpty()) return false;
+        synchronized (studies) {
+            DicomStudy existing = getStudyByUID(remoteStudy.getStudyInstanceUID());
+            if (existing != null) {
+                return existing.isDistant()
+                        && remoteStudy.getSourceNodeName().equals(existing.getSourceNodeName());
+            }
+            studies.add(remoteStudy);
+        }
+        if (!save(java.util.Collections.singletonList(remoteStudy))) {
+            synchronized (studies) {
+                studies.remove(remoteStudy);
+            }
+            return false;
+        }
+        notifyDatabaseChanged();
+        return true;
+    }
+
     /**
      * スタディリストを取得
      * HOROS-20240407準拠
@@ -510,6 +582,7 @@ public class DicomDatabase {
                     "performingPhysician TEXT, " +
                     "institutionName TEXT, " +
                     "studyID TEXT, " +
+                    "sourceNodeName TEXT, " +
                     "hidden INTEGER DEFAULT 0" +
                     ")");
 
@@ -654,6 +727,16 @@ public class DicomDatabase {
 
                         // e.getMessage());
                     }
+                }
+            }
+
+            boolean hasSourceNodeColumn = false;
+            try (ResultSet rs = sqliteConnection.getMetaData().getColumns(null, null, "Study", "sourceNodeName")) {
+                hasSourceNodeColumn = rs.next();
+            }
+            if (!hasSourceNodeColumn) {
+                try (Statement stmt = sqliteConnection.createStatement()) {
+                    stmt.execute("ALTER TABLE Study ADD COLUMN sourceNodeName TEXT");
                 }
             }
         } catch (Exception e) {
@@ -898,6 +981,11 @@ public class DicomDatabase {
                 study.setPerformingPhysician(rs.getString("performingPhysician"));
                 study.setInstitutionName(rs.getString("institutionName"));
                 study.setStudyID(rs.getString("studyID"));
+                try {
+                    study.setSourceNodeName(rs.getString("sourceNodeName"));
+                } catch (SQLException ignored) {
+                    study.setSourceNodeName(null);
+                }
 
                 // HOROS-20240407準拠: studyNameを読み込む
                 study.setStudyName(rs.getString("studyName"));
@@ -1367,32 +1455,123 @@ public class DicomDatabase {
             return false;
         }
 
-        if (studiesToSave == null || studiesToSave.isEmpty()) {
-            return true;
+        if (studiesToSave != null && !studiesToSave.isEmpty()) {
+            try {
+                sqliteConnection.setAutoCommit(false);
+                for (DicomStudy study : studiesToSave) {
+                    saveStudy(study);
+                }
+                sqliteConnection.commit();
+                sqliteConnection.setAutoCommit(true);
+            } catch (SQLException e) {
+                try {
+                    sqliteConnection.rollback();
+                    sqliteConnection.setAutoCommit(true);
+                } catch (SQLException ignored) {
+                }
+                return false;
+            }
         }
+        return saveAlbumsToDatabase();
+    }
 
-        // System.out.println(">>> SQL Commit/Save (Write) [" + sqliteDatabasePath + "]
-        // items: " + studiesToSave.size());
-
+    private boolean saveAlbumsToDatabase() {
         try {
-            // HOROS-20240407準拠: トランザクションを使用して高速化
             sqliteConnection.setAutoCommit(false);
+            java.util.Set<Integer> retainedAlbumIds = new java.util.HashSet<>();
+            synchronized (albums) {
+                for (DicomAlbum album : albums) {
+                    if (album.getName() == null || album.getName().trim().isEmpty()) continue;
+                    Integer albumId = album.getIndex();
+                    if (albumId == null) {
+                        try (PreparedStatement find = sqliteConnection.prepareStatement(
+                                "SELECT id FROM Album WHERE name = ?")) {
+                            find.setString(1, album.getName());
+                            try (ResultSet rs = find.executeQuery()) {
+                                if (rs.next()) albumId = rs.getInt(1);
+                            }
+                        }
+                    }
 
-            for (DicomStudy study : studiesToSave) {
-                saveStudy(study);
+                    boolean smart = Boolean.TRUE.equals(album.isSmartAlbum());
+                    if (albumId == null) {
+                        try (PreparedStatement insert = sqliteConnection.prepareStatement(
+                                "INSERT INTO Album (name, smartAlbum, predicate, dateAdded) VALUES (?, ?, ?, ?)",
+                                Statement.RETURN_GENERATED_KEYS)) {
+                            insert.setString(1, album.getName());
+                            insert.setInt(2, smart ? 1 : 0);
+                            insert.setString(3, smart ? album.getPredicateString() : null);
+                            insert.setString(4, LocalDateTime.now().toString());
+                            insert.executeUpdate();
+                            try (ResultSet keys = insert.getGeneratedKeys()) {
+                                if (keys.next()) albumId = keys.getInt(1);
+                            }
+                        }
+                    } else {
+                        try (PreparedStatement update = sqliteConnection.prepareStatement(
+                                "UPDATE Album SET name = ?, smartAlbum = ?, predicate = ? WHERE id = ?")) {
+                            update.setString(1, album.getName());
+                            update.setInt(2, smart ? 1 : 0);
+                            update.setString(3, smart ? album.getPredicateString() : null);
+                            update.setInt(4, albumId);
+                            update.executeUpdate();
+                        }
+                    }
+                    if (albumId == null) throw new SQLException("Could not assign album database ID");
+                    album.setIndex(albumId);
+                    retainedAlbumIds.add(albumId);
+
+                    try (PreparedStatement delete = sqliteConnection.prepareStatement(
+                            "DELETE FROM AlbumStudy WHERE albumId = ?")) {
+                        delete.setInt(1, albumId);
+                        delete.executeUpdate();
+                    }
+                    if (!smart) {
+                        try (PreparedStatement link = sqliteConnection.prepareStatement(
+                                "INSERT OR IGNORE INTO AlbumStudy (albumId, studyId) VALUES (?, ?)")) {
+                            for (DicomStudy study : album.getStudies()) {
+                                if (study.getStudyInstanceUID() == null) continue;
+                                int studyId = getStudyDbId(study.getStudyInstanceUID());
+                                if (studyId < 0) continue;
+                                link.setInt(1, albumId);
+                                link.setInt(2, studyId);
+                                link.addBatch();
+                            }
+                            link.executeBatch();
+                        }
+                    }
+                }
             }
 
+            List<Integer> staleAlbumIds = new ArrayList<>();
+            try (Statement query = sqliteConnection.createStatement();
+                    ResultSet rs = query.executeQuery("SELECT id FROM Album")) {
+                while (rs.next()) {
+                    int id = rs.getInt(1);
+                    if (!retainedAlbumIds.contains(id)) staleAlbumIds.add(id);
+                }
+            }
+            try (PreparedStatement deleteLinks = sqliteConnection.prepareStatement(
+                    "DELETE FROM AlbumStudy WHERE albumId = ?");
+                    PreparedStatement deleteAlbum = sqliteConnection.prepareStatement(
+                            "DELETE FROM Album WHERE id = ?")) {
+                for (Integer id : staleAlbumIds) {
+                    deleteLinks.setInt(1, id);
+                    deleteLinks.addBatch();
+                    deleteAlbum.setInt(1, id);
+                    deleteAlbum.addBatch();
+                }
+                deleteLinks.executeBatch();
+                deleteAlbum.executeBatch();
+            }
             sqliteConnection.commit();
             sqliteConnection.setAutoCommit(true);
-
             return true;
         } catch (SQLException e) {
-
             try {
                 sqliteConnection.rollback();
                 sqliteConnection.setAutoCommit(true);
-            } catch (SQLException e2) {
-
+            } catch (SQLException ignored) {
             }
             return false;
         }
@@ -1420,15 +1599,15 @@ public class DicomDatabase {
                     "(id, studyInstanceUID, name, patientID, patientUID, patientBirthDate, patientSex, " +
                     "studyName, modality, date, dateAdded, " +
                     "numberOfImages, comment, accessionNumber, referringPhysician, " +
-                    "performingPhysician, institutionName, studyID, hidden) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    "performingPhysician, institutionName, studyID, sourceNodeName, hidden) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         } else {
             sql = "INSERT OR REPLACE INTO Study " +
                     "(studyInstanceUID, name, patientID, patientUID, patientBirthDate, patientSex, " +
                     "studyName, modality, date, dateAdded, " +
                     "numberOfImages, comment, accessionNumber, referringPhysician, " +
-                    "performingPhysician, institutionName, studyID, hidden) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    "performingPhysician, institutionName, studyID, sourceNodeName, hidden) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         }
 
         try (PreparedStatement pstmt = sqliteConnection.prepareStatement(sql)) {
@@ -1453,6 +1632,7 @@ public class DicomDatabase {
             pstmt.setString(idx++, study.getPerformingPhysician());
             pstmt.setString(idx++, study.getInstitutionName());
             pstmt.setString(idx++, study.getStudyID());
+            pstmt.setString(idx++, study.getSourceNodeName());
             pstmt.setInt(idx++, study.isHidden() ? 1 : 0);
 
             pstmt.executeUpdate();
@@ -1795,91 +1975,621 @@ public class DicomDatabase {
      * デフォルトアルバムを追加
      */
     public void addDefaultAlbums() {
+        String[][] defaults = {
+                { "Today", "date >= $TODAY" },
+                { "Yesterday", "date >= $YESTERDAY AND date < $TODAY" },
+                { "Last Week", "date >= $LASTWEEK" }
+        };
+        synchronized (albums) {
+            for (String[] descriptor : defaults) {
+                boolean exists = false;
+                for (DicomAlbum album : albums) {
+                    if (descriptor[0].equalsIgnoreCase(album.getName())) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) albums.add(new DicomAlbum(descriptor[0], descriptor[1]));
+            }
+        }
+        if (!save()) throw new IllegalStateException("Failed to save default albums");
     }
 
     /**
      * アルバム配列を取得
      */
     public List<Object> albums() {
-        return new java.util.ArrayList<>();
+        List<DicomAlbum> sorted = getAlbums();
+        sorted.sort(DicomAlbum::compareTo);
+        return new ArrayList<>(sorted);
     }
 
     /**
      * スマートアルバムフィルターの述語を作成
      */
     public static Object predicateForSmartAlbumFilter(String string) {
-        return null;
+        AlbumRuleEngine.RuleSet rules = AlbumRuleEngine.parsePredicate(string);
+        return (java.util.function.Predicate<DicomStudy>) rules::evaluate;
     }
 
     /**
      * アルバムをパスに保存
      */
     public void saveAlbumsToPath(String path) {
+        if (path == null || path.trim().isEmpty()) {
+            throw new IllegalArgumentException("Album archive path is empty");
+        }
+        if (!save()) {
+            throw new IllegalStateException("Failed to save database before exporting albums");
+        }
+
+        List<Map<String, Object>> archive = new ArrayList<>();
+        synchronized (albums) {
+            for (DicomAlbum album : albums) {
+                Map<String, Object> entry = new HashMap<>();
+                entry.put("name", album.getName());
+                boolean smart = Boolean.TRUE.equals(album.isSmartAlbum());
+                entry.put("smartAlbum", smart);
+                if (smart) {
+                    entry.put("predicateString", album.getPredicateString());
+                } else {
+                    List<String> studyUIDs = new ArrayList<>();
+                    for (DicomStudy study : album.getStudies()) {
+                        if (study.getStudyInstanceUID() != null) {
+                            studyUIDs.add(study.getStudyInstanceUID());
+                        }
+                    }
+                    entry.put("studies", studyUIDs);
+                }
+                archive.add(entry);
+            }
+        }
+
+        java.nio.file.Path target = java.nio.file.Paths.get(path).toAbsolutePath();
+        java.nio.file.Path parent = target.getParent();
+        java.nio.file.Path temp = null;
+        try {
+            if (parent != null) java.nio.file.Files.createDirectories(parent);
+            temp = java.nio.file.Files.createTempFile(parent, "albums-", ".tmp");
+            javax.xml.stream.XMLStreamWriter xml = javax.xml.stream.XMLOutputFactory.newFactory()
+                    .createXMLStreamWriter(java.nio.file.Files.newOutputStream(temp), "UTF-8");
+            xml.writeStartDocument("UTF-8", "1.0");
+            xml.writeStartElement("plist");
+            xml.writeAttribute("version", "1.0");
+            xml.writeStartElement("array");
+            for (Map<String, Object> entry : archive) {
+                xml.writeStartElement("dict");
+                writePlistString(xml, "name", String.valueOf(entry.get("name")));
+                xml.writeStartElement("key"); xml.writeCharacters("smartAlbum"); xml.writeEndElement();
+                xml.writeEmptyElement(Boolean.TRUE.equals(entry.get("smartAlbum")) ? "true" : "false");
+                if (Boolean.TRUE.equals(entry.get("smartAlbum"))) {
+                    writePlistString(xml, "predicateString", (String) entry.get("predicateString"));
+                } else {
+                    xml.writeStartElement("key"); xml.writeCharacters("studies"); xml.writeEndElement();
+                    xml.writeStartElement("array");
+                    @SuppressWarnings("unchecked")
+                    List<String> studyUIDs = (List<String>) entry.get("studies");
+                    for (String uid : studyUIDs) {
+                        xml.writeStartElement("dict");
+                        writePlistString(xml, "studyInstanceUID", uid);
+                        xml.writeEndElement();
+                    }
+                    xml.writeEndElement();
+                }
+                xml.writeEndElement();
+            }
+            xml.writeEndElement();
+            xml.writeEndElement();
+            xml.writeEndDocument();
+            xml.close();
+            try {
+                java.nio.file.Files.move(temp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
+                java.nio.file.Files.move(temp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception ex) {
+            throw new IllegalStateException("Failed to export albums to " + target, ex);
+        } finally {
+            if (temp != null) {
+                try { java.nio.file.Files.deleteIfExists(temp); } catch (java.io.IOException ignored) { }
+            }
+        }
     }
 
     /**
      * アルバムをパスから読み込み
      */
     public void loadAlbumsFromPath(String path) {
+        if (path == null || path.trim().isEmpty()) {
+            throw new IllegalArgumentException("Album archive path is empty");
+        }
+        java.io.File file = new java.io.File(path);
+        if (!file.isFile()) {
+            throw new IllegalArgumentException("Album archive does not exist: " + path);
+        }
+
+        List<Map<String, Object>> imported = new ArrayList<>();
+        try {
+            com.fasterxml.jackson.databind.JsonNode root = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readTree(file);
+            com.fasterxml.jackson.databind.JsonNode entries = root.isArray() ? root : root.path("albums");
+            if (entries.isArray()) {
+                for (com.fasterxml.jackson.databind.JsonNode node : entries) {
+                    if (!node.hasNonNull("name") || node.path("name").asText().trim().isEmpty()) continue;
+                    Map<String, Object> entry = new HashMap<>();
+                    entry.put("name", node.path("name").asText().trim());
+                    entry.put("smartAlbum", node.path("smartAlbum").asBoolean(false));
+                    if (node.hasNonNull("predicateString")) {
+                        entry.put("predicateString", node.path("predicateString").asText());
+                    }
+                    List<String> studyUIDs = new ArrayList<>();
+                    if (node.path("studies").isArray()) {
+                        for (com.fasterxml.jackson.databind.JsonNode study : node.path("studies")) {
+                            String uid = study.isTextual() ? study.asText() : study.path("studyInstanceUID").asText();
+                            if (!uid.isEmpty()) studyUIDs.add(uid);
+                        }
+                    }
+                    entry.put("studies", studyUIDs);
+                    imported.add(entry);
+                }
+            }
+        } catch (Exception jsonException) {
+            try {
+                readPlistAlbums(file, imported);
+            } catch (Exception plistException) {
+                // Legacy OculusJJ archive: one album per line, optional name|predicate.
+                try (java.io.BufferedReader reader = java.nio.file.Files.newBufferedReader(file.toPath(),
+                        java.nio.charset.StandardCharsets.UTF_8)) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        line = line.trim();
+                        if (line.isEmpty() || line.startsWith("#")) continue;
+                        int separator = line.indexOf('|');
+                        Map<String, Object> entry = new HashMap<>();
+                        entry.put("name", (separator >= 0 ? line.substring(0, separator) : line).trim());
+                        entry.put("smartAlbum", separator >= 0 && separator < line.length() - 1);
+                        if (separator >= 0) entry.put("predicateString", line.substring(separator + 1).trim());
+                        entry.put("studies", new ArrayList<String>());
+                        if (!((String) entry.get("name")).isEmpty()) imported.add(entry);
+                    }
+                } catch (java.io.IOException ex) {
+                    throw new IllegalArgumentException("Unsupported album archive: " + path, jsonException);
+                }
+            }
+        }
+
+        boolean changed = false;
+        synchronized (albums) {
+            for (Map<String, Object> entry : imported) {
+                String name = (String) entry.get("name");
+                DicomAlbum album = null;
+                for (DicomAlbum existing : albums) {
+                    if (existing.getName() != null && existing.getName().equalsIgnoreCase(name)) {
+                        album = existing;
+                        break;
+                    }
+                }
+                boolean smart = Boolean.TRUE.equals(entry.get("smartAlbum"));
+                if (album == null) {
+                    album = smart
+                            ? new DicomAlbum(name, (String) entry.get("predicateString"))
+                            : new DicomAlbum(name);
+                    albums.add(album);
+                    changed = true;
+                }
+                if (!smart) {
+                    @SuppressWarnings("unchecked")
+                    List<String> studyUIDs = (List<String>) entry.get("studies");
+                    for (String uid : studyUIDs) {
+                        DicomStudy study = getStudyByUID(uid);
+                        if (study != null && album.getStudies().add(study)) changed = true;
+                    }
+                }
+            }
+        }
+        if (changed && !save()) {
+            throw new IllegalStateException("Failed to save imported albums");
+        }
+    }
+
+    private static void writePlistString(javax.xml.stream.XMLStreamWriter xml, String key, String value)
+            throws javax.xml.stream.XMLStreamException {
+        if (value == null) return;
+        xml.writeStartElement("key"); xml.writeCharacters(key); xml.writeEndElement();
+        xml.writeStartElement("string"); xml.writeCharacters(value); xml.writeEndElement();
+    }
+
+    private static void readPlistAlbums(java.io.File file, List<Map<String, Object>> imported) throws Exception {
+        javax.xml.parsers.DocumentBuilderFactory factory = javax.xml.parsers.DocumentBuilderFactory.newInstance();
+        factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+        factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        factory.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        factory.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+        javax.xml.parsers.DocumentBuilder builder = factory.newDocumentBuilder();
+        builder.setEntityResolver((publicId, systemId) -> new org.xml.sax.InputSource(new java.io.StringReader("")));
+        org.w3c.dom.Document document = builder.parse(file);
+        org.w3c.dom.NodeList arrays = document.getElementsByTagName("array");
+        if (arrays.getLength() == 0) throw new IllegalArgumentException("No album array in plist");
+        org.w3c.dom.Element rootArray = (org.w3c.dom.Element) arrays.item(0);
+        for (org.w3c.dom.Node node = rootArray.getFirstChild(); node != null; node = node.getNextSibling()) {
+            if (!(node instanceof org.w3c.dom.Element) || !"dict".equals(node.getNodeName())) continue;
+            Map<String, Object> entry = new HashMap<>();
+            List<String> studyUIDs = new ArrayList<>();
+            org.w3c.dom.Node child = node.getFirstChild();
+            while (child != null) {
+                if (child instanceof org.w3c.dom.Element && "key".equals(child.getNodeName())) {
+                    String key = child.getTextContent();
+                    org.w3c.dom.Node value = child.getNextSibling();
+                    while (value != null && !(value instanceof org.w3c.dom.Element)) value = value.getNextSibling();
+                    if (value == null) break;
+                    if ("name".equals(key) && "string".equals(value.getNodeName())) {
+                        entry.put("name", value.getTextContent().trim());
+                    } else if ("smartAlbum".equals(key)) {
+                        entry.put("smartAlbum", "true".equals(value.getNodeName()));
+                    } else if ("predicateString".equals(key) && "string".equals(value.getNodeName())) {
+                        entry.put("predicateString", value.getTextContent());
+                    } else if ("studies".equals(key) && "array".equals(value.getNodeName())) {
+                        readPlistStudyUIDs((org.w3c.dom.Element) value, studyUIDs);
+                    }
+                    child = value.getNextSibling();
+                } else {
+                    child = child.getNextSibling();
+                }
+            }
+            if (entry.get("name") instanceof String && !((String) entry.get("name")).isEmpty()) {
+                entry.putIfAbsent("smartAlbum", false);
+                entry.put("studies", studyUIDs);
+                imported.add(entry);
+            }
+        }
+        if (imported.isEmpty()) throw new IllegalArgumentException("No albums in plist");
+    }
+
+    private static void readPlistStudyUIDs(org.w3c.dom.Element array, List<String> studyUIDs) {
+        for (org.w3c.dom.Node node = array.getFirstChild(); node != null; node = node.getNextSibling()) {
+            if (!(node instanceof org.w3c.dom.Element)) continue;
+            if ("string".equals(node.getNodeName())) {
+                studyUIDs.add(node.getTextContent());
+            } else if ("dict".equals(node.getNodeName())) {
+                org.w3c.dom.Node child = node.getFirstChild();
+                while (child != null) {
+                    if (child instanceof org.w3c.dom.Element && "key".equals(child.getNodeName())
+                            && "studyInstanceUID".equals(child.getTextContent())) {
+                        org.w3c.dom.Node value = child.getNextSibling();
+                        while (value != null && !(value instanceof org.w3c.dom.Element)) value = value.getNextSibling();
+                        if (value != null && "string".equals(value.getNodeName())) studyUIDs.add(value.getTextContent());
+                        break;
+                    }
+                    child = child.getNextSibling();
+                }
+            }
+        }
     }
 
     /**
      * スタディをアルバムに追加
      */
     public void addStudies(List<Object> dicomStudies, Object dicomAlbum) {
+        if (dicomStudies == null || dicomStudies.isEmpty() || !(dicomAlbum instanceof DicomAlbum)) return;
+        DicomAlbum target = (DicomAlbum) dicomAlbum;
+        List<DicomStudy> selectedStudies = new ArrayList<>();
+        for (Object item : dicomStudies) {
+            DicomStudy study = null;
+            if (item instanceof DicomStudy) {
+                study = (DicomStudy) item;
+            } else if (item instanceof DicomSeries) {
+                study = ((DicomSeries) item).getStudy();
+            } else if (item instanceof DicomImage) {
+                DicomSeries series = ((DicomImage) item).getSeries();
+                if (series != null) study = series.getStudy();
+            }
+            if (study != null && !selectedStudies.contains(study)) selectedStudies.add(study);
+        }
+        if (selectedStudies.isEmpty()) return;
+
+        boolean albumExists;
+        synchronized (albums) {
+            albumExists = albums.contains(target);
+            if (!albumExists) {
+                for (DicomAlbum album : albums) {
+                    if (album.getName() != null && album.getName().equals(target.getName())) {
+                        target = album;
+                        albumExists = true;
+                        break;
+                    }
+                }
+            }
+            if (!albumExists) return;
+            for (DicomStudy study : selectedStudies) target.addStudiesObject(study);
+        }
+        if (!save(selectedStudies) || !save()) {
+            throw new IllegalStateException("Failed to save album Study membership");
+        }
     }
 
     /**
      * Studyを削除
      * HOROS-20240407準拠
      */
-    public void deleteStudy(DicomStudy study) {
+    public boolean deleteStudy(DicomStudy study) {
         if (study == null || sqliteConnection == null) {
-            return;
+            return false;
         }
+        try {
+            sqliteConnection.setAutoCommit(false);
+            try {
+                int studyDbId = getStudyDbId(study.getStudyInstanceUID());
+                if (studyDbId > 0) {
+                    try (PreparedStatement pstmt = sqliteConnection.prepareStatement(
+                            "DELETE FROM AlbumStudy WHERE studyId = ?")) {
+                        pstmt.setInt(1, studyDbId);
+                        pstmt.executeUpdate();
+                    }
+                    try (PreparedStatement pstmt = sqliteConnection.prepareStatement(
+                            "DELETE FROM Image WHERE seriesId IN (SELECT id FROM Series WHERE studyId = ?)")) {
+                        pstmt.setInt(1, studyDbId);
+                        pstmt.executeUpdate();
+                    }
+                    try (PreparedStatement pstmt = sqliteConnection.prepareStatement("DELETE FROM Series WHERE studyId = ?")) {
+                        pstmt.setInt(1, studyDbId);
+                        pstmt.executeUpdate();
+                    }
+                    try (PreparedStatement pstmt = sqliteConnection.prepareStatement("DELETE FROM Study WHERE id = ?")) {
+                        pstmt.setInt(1, studyDbId);
+                        pstmt.executeUpdate();
+                    }
+                }
+                sqliteConnection.commit();
+                synchronized (studies) {
+                    studies.remove(study);
+                }
+                synchronized (albums) {
+                    for (DicomAlbum album : albums) album.removeStudiesObject(study);
+                }
+                return true;
+            } catch (SQLException ex) {
+                sqliteConnection.rollback();
+                throw ex;
+            } finally {
+                sqliteConnection.setAutoCommit(true);
+            }
+        } catch (SQLException e) {
+            logger.warn("Failed to delete study {}", study.getStudyInstanceUID(), e);
+            return false;
+        }
+    }
+
+    public int runDatabaseAutoCleaning(boolean startup) {
+        if (startup && !baseDirPath.equals(defaultBaseDirPath())) return 0;
+        boolean deleteEntire = startup && com.oculus.jj.config.AppPreferences.getBool("database.deleteEntireAtStartup", false);
+        if (!deleteEntire && !com.oculus.jj.config.AppPreferences.getBool("database.autoCleanEnabled", false)) return 0;
+
+        boolean filterByAcquisition = com.oculus.jj.config.AppPreferences.getBool("database.cleanAcqOlder", false);
+        boolean filterByLastOpened = com.oculus.jj.config.AppPreferences.getBool("database.cleanNotOpened", false);
+        boolean filterByComments = com.oculus.jj.config.AppPreferences.getBool("database.cleanCommentEnabled", false);
+        boolean filterByDiskSpace = com.oculus.jj.config.AppPreferences.getBool("database.cleanDiskSpaceEnabled", true);
+        if (!deleteEntire && !filterByAcquisition && !filterByLastOpened && !filterByComments && !filterByDiskSpace) return 0;
+
+        long minimumFreeBytes = diskSpaceThresholdBytes();
+        if (!deleteEntire && filterByDiskSpace && getUsableSpaceBytes() >= minimumFreeBytes) return 0;
+
+        java.time.LocalDateTime now = java.time.LocalDateTime.now();
+        java.time.LocalDateTime acquisitionCutoff = now.minus(agePeriod("database.cleanAcqAge"));
+        java.time.LocalDateTime lastOpenedCutoff = now.minus(agePeriod("database.cleanNotOpenedAge"));
+        List<DicomStudy> candidates = new ArrayList<>();
+        synchronized (studies) {
+            for (DicomStudy study : studies) {
+                if (study == null || study.isDistant()) continue;
+                if (!deleteEntire && !studyMatchesAutoClean(study, filterByAcquisition, acquisitionCutoff,
+                        filterByLastOpened, lastOpenedCutoff, filterByComments)) continue;
+                if (!deleteEntire && com.oculus.jj.config.AppPreferences.getBool("database.keepStudiesWithComments", true)
+                        && hasStudyComments(study)) continue;
+                if (!deleteEntire && com.oculus.jj.config.AppPreferences.getBool("database.keepStudiesInAlbum", true)
+                        && belongsToRegularAlbum(study)) continue;
+                candidates.add(study);
+            }
+        }
+        candidates.sort(autoCleanComparator(com.oculus.jj.config.AppPreferences.getInt("database.cleanPolicy", 1)));
+
+        int deleted = 0;
+        boolean deleteLinkedOriginal = com.oculus.jj.config.AppPreferences.getBool("database.deleteLinkedOriginal", false);
+        for (DicomStudy study : candidates) {
+            if (!deleteEntire && filterByDiskSpace && getUsableSpaceBytes() >= minimumFreeBytes) break;
+            List<java.nio.file.Path> filesToDelete = filesToDeleteForStudy(study, deleteLinkedOriginal);
+            if (!deleteStudy(study)) continue;
+            deleted++;
+            for (java.nio.file.Path path : filesToDelete) {
+                try { java.nio.file.Files.deleteIfExists(path); }
+                catch (Exception ex) { logger.warn("Could not remove cleaned DICOM file {}", path, ex); }
+            }
+        }
+        if (deleted > 0) notifyDatabaseChanged();
+        return deleted;
+    }
+
+    private boolean studyMatchesAutoClean(DicomStudy study, boolean byAcquisition,
+            java.time.LocalDateTime acquisitionCutoff, boolean byLastOpened,
+            java.time.LocalDateTime lastOpenedCutoff, boolean byComments) {
+        if (byAcquisition && (study.getDate() == null || !study.getDate().isBefore(acquisitionCutoff))) return false;
+        if (byLastOpened && (study.getDateOpened() != null && !study.getDateOpened().isBefore(lastOpenedCutoff))) return false;
+        if (byComments) {
+            String comments = String.join(" ", safeComment(study.getComment()), safeComment(study.getComment2()),
+                    safeComment(study.getComment3()), safeComment(study.getComment4()));
+            String filter = com.oculus.jj.config.AppPreferences.getStr("database.cleanCommentText", "").trim();
+            if (filter.isEmpty()) return false;
+            boolean contains = comments.toLowerCase(java.util.Locale.ROOT).contains(filter.toLowerCase(java.util.Locale.ROOT));
+            boolean shouldContain = com.oculus.jj.config.AppPreferences.getInt("database.cleanCommentMode", 0) == 0;
+            if (contains != shouldContain) return false;
+        }
+        return true;
+    }
+
+    private static String safeComment(String value) { return value == null ? "" : value; }
+
+    private boolean hasStudyComments(DicomStudy study) {
+        return !safeComment(study.getComment()).trim().isEmpty() || !safeComment(study.getComment2()).trim().isEmpty()
+                || !safeComment(study.getComment3()).trim().isEmpty() || !safeComment(study.getComment4()).trim().isEmpty();
+    }
+
+    private boolean belongsToRegularAlbum(DicomStudy study) {
+        for (DicomAlbum album : getAlbums()) {
+            if (album != null && !Boolean.TRUE.equals(album.isSmartAlbum())
+                    && album.getStudies() != null && album.getStudies().contains(study)) return true;
+        }
+        return false;
+    }
+
+    private java.time.Period agePeriod(String key) {
+        switch (Math.max(0, Math.min(4, com.oculus.jj.config.AppPreferences.getInt(key, 0)))) {
+            case 1: return java.time.Period.ofMonths(6);
+            case 2: return java.time.Period.ofYears(1);
+            case 3: return java.time.Period.ofYears(2);
+            case 4: return java.time.Period.ofYears(5);
+            default: return java.time.Period.ofMonths(3);
+        }
+    }
+
+    private long diskSpaceThresholdBytes() {
+        int index = Math.max(0, Math.min(3, com.oculus.jj.config.AppPreferences.getInt("database.cleanDiskSpace", 0)));
+        long gigabytes;
+        switch (index) {
+            case 1: gigabytes = 2; break;
+            case 2: gigabytes = 5; break;
+            case 3: gigabytes = 10; break;
+            default: gigabytes = 1; break;
+        }
+        return gigabytes * 1024L * 1024L * 1024L;
+    }
+
+    private long getUsableSpaceBytes() {
+        return new File(getDataDirPath()).getUsableSpace();
+    }
+
+    private java.util.Comparator<DicomStudy> autoCleanComparator(int policy) {
+        return java.util.Comparator.comparing(study -> {
+            switch (policy) {
+                case 0: return study.getDate();
+                case 2: return study.getDateOpened();
+                default: return study.getDateAdded();
+            }
+        }, java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder()));
+    }
+
+    private List<java.nio.file.Path> filesToDeleteForStudy(DicomStudy study, boolean deleteLinkedOriginal) {
+        List<java.nio.file.Path> files = new ArrayList<>();
+        java.nio.file.Path managedRoot = java.nio.file.Paths.get(getDataDirPath()).toAbsolutePath().normalize();
+        if (study.getSeries() == null) return files;
+        for (DicomSeries series : study.getSeries()) {
+            if (series == null) continue;
+            loadImagesForSeriesIfNeeded(series);
+            if (series.getImages() == null) continue;
+            for (DicomImage image : series.getImages()) {
+                if (image == null || image.completePath() == null) continue;
+                try {
+                    java.nio.file.Path path = java.nio.file.Paths.get(image.completePath()).toRealPath();
+                    boolean managed = Boolean.TRUE.equals(image.getInDatabaseFolder()) && path.startsWith(managedRoot);
+                    if (managed || deleteLinkedOriginal && !managed) files.add(path);
+                } catch (Exception ignored) { }
+            }
+        }
+        return files;
+    }
+
+    public boolean mergeStudiesDatabaseOnly(DicomStudy destination, List<DicomStudy> selectedStudies) {
+        if (destination == null || selectedStudies == null || selectedStudies.size() < 2
+                || sqliteConnection == null || destination.isDistant()) return false;
+        List<DicomStudy> sources = new ArrayList<>();
+        for (DicomStudy study : selectedStudies) {
+            if (study == null || study == destination || study.isDistant()) continue;
+            if (!sources.contains(study)) sources.add(study);
+        }
+        if (sources.isEmpty()) return false;
+
+        loadSeriesForStudyIfNeeded(destination);
+        for (DicomStudy source : sources) loadSeriesForStudyIfNeeded(source);
 
         try {
-            // まずStudyのIDを取得
-            String selectSql = "SELECT id FROM Study WHERE studyInstanceUID = ?";
-            int studyDbId = -1;
-            try (PreparedStatement pstmt = sqliteConnection.prepareStatement(selectSql)) {
-                pstmt.setString(1, study.getStudyInstanceUID());
-                ResultSet rs = pstmt.executeQuery();
-                if (rs.next()) {
-                    studyDbId = rs.getInt("id");
-                }
+            int destinationId = getStudyDbId(destination.getStudyInstanceUID());
+            if (destinationId <= 0) return false;
+            Map<DicomStudy, Integer> sourceIds = new HashMap<>();
+            for (DicomStudy source : sources) {
+                int sourceId = getStudyDbId(source.getStudyInstanceUID());
+                if (sourceId <= 0) return false;
+                sourceIds.put(source, sourceId);
             }
 
-            if (studyDbId > 0) {
-                // Seriesに属するImageを削除
-                String deleteImagesSql = "DELETE FROM Image WHERE seriesId IN (SELECT id FROM Series WHERE studyId = ?)";
-                try (PreparedStatement pstmt = sqliteConnection.prepareStatement(deleteImagesSql)) {
-                    pstmt.setInt(1, studyDbId);
-                    pstmt.executeUpdate();
+            sqliteConnection.setAutoCommit(false);
+            try {
+                for (Integer sourceId : sourceIds.values()) {
+                    try (PreparedStatement mergeAlbums = sqliteConnection.prepareStatement(
+                            "INSERT OR IGNORE INTO AlbumStudy (albumId, studyId) SELECT albumId, ? FROM AlbumStudy WHERE studyId = ?")) {
+                        mergeAlbums.setInt(1, destinationId);
+                        mergeAlbums.setInt(2, sourceId);
+                        mergeAlbums.executeUpdate();
+                    }
+                    try (PreparedStatement removeSourceAlbums = sqliteConnection.prepareStatement(
+                            "DELETE FROM AlbumStudy WHERE studyId = ?")) {
+                        removeSourceAlbums.setInt(1, sourceId);
+                        removeSourceAlbums.executeUpdate();
+                    }
+                    try (PreparedStatement reparent = sqliteConnection.prepareStatement(
+                            "UPDATE Series SET studyId = ? WHERE studyId = ?")) {
+                        reparent.setInt(1, destinationId);
+                        reparent.setInt(2, sourceId);
+                        reparent.executeUpdate();
+                    }
+                    try (PreparedStatement delete = sqliteConnection.prepareStatement("DELETE FROM Study WHERE id = ?")) {
+                        delete.setInt(1, sourceId);
+                        delete.executeUpdate();
+                    }
                 }
-
-                // Seriesを削除
-                String deleteSeriesSql = "DELETE FROM Series WHERE studyId = ?";
-                try (PreparedStatement pstmt = sqliteConnection.prepareStatement(deleteSeriesSql)) {
-                    pstmt.setInt(1, studyDbId);
-                    pstmt.executeUpdate();
+                try (PreparedStatement updateCount = sqliteConnection.prepareStatement(
+                        "UPDATE Study SET numberOfImages = COALESCE((SELECT SUM(numberOfImages) FROM Series WHERE studyId = ?), 0) WHERE id = ?")) {
+                    updateCount.setInt(1, destinationId);
+                    updateCount.setInt(2, destinationId);
+                    updateCount.executeUpdate();
                 }
-
-                // Studyを削除
-                String deleteStudySql = "DELETE FROM Study WHERE id = ?";
-                try (PreparedStatement pstmt = sqliteConnection.prepareStatement(deleteStudySql)) {
-                    pstmt.setInt(1, studyDbId);
-                    pstmt.executeUpdate();
-                }
+                sqliteConnection.commit();
+            } catch (SQLException ex) {
+                sqliteConnection.rollback();
+                throw ex;
+            } finally {
+                sqliteConnection.setAutoCommit(true);
             }
 
-            // メモリからも削除
             synchronized (studies) {
-                studies.remove(study);
+                for (DicomStudy source : sources) {
+                    if (source.getSeries() != null) {
+                        for (DicomSeries series : new ArrayList<>(source.getSeries())) {
+                            source.removeSeriesObject(series);
+                            destination.addSeriesObject(series);
+                            series.setStudy(destination);
+                        }
+                    }
+                    studies.remove(source);
+                }
+                int totalImages = 0;
+                if (destination.getSeries() != null) {
+                    for (DicomSeries series : destination.getSeries()) {
+                        totalImages += series.getNumberOfImages() != null ? series.getNumberOfImages() : 0;
+                    }
+                }
+                destination.setNumberOfImages(totalImages);
             }
-
+            synchronized (albums) {
+                for (DicomAlbum album : albums) {
+                    for (DicomStudy source : sources) {
+                        if (album.getStudies().remove(source)) album.addStudiesObject(destination);
+                    }
+                }
+            }
+            notifyDatabaseChanged();
+            return true;
         } catch (SQLException e) {
-
+            logger.warn("Failed to merge studies into {}", destination.getStudyInstanceUID(), e);
+            return false;
         }
     }
 
@@ -1887,12 +2597,13 @@ public class DicomDatabase {
      * Seriesを削除
      * HOROS-20240407準拠
      */
-    public void deleteSeries(DicomSeries series) {
+    public boolean deleteSeries(DicomSeries series) {
         if (series == null || sqliteConnection == null) {
-            return;
+            return false;
         }
 
         try {
+            sqliteConnection.setAutoCommit(false);
             // まずSeriesのIDを取得
             String selectSql = "SELECT id FROM Series WHERE seriesInstanceUID = ?";
             int seriesDbId = -1;
@@ -1920,15 +2631,24 @@ public class DicomDatabase {
                 }
             }
 
-            // メモリからも削除
+            sqliteConnection.commit();
             DicomStudy study = series.getStudy();
             if (study != null && study.getSeries() != null) {
                 study.getSeries().remove(series);
             }
-
+            return true;
         } catch (SQLException e) {
-
-            // e);
+            try {
+                sqliteConnection.rollback();
+            } catch (SQLException ignored) {
+            }
+            logger.warn("Failed to delete series {}", series.getSeriesInstanceUID(), e);
+            return false;
+        } finally {
+            try {
+                sqliteConnection.setAutoCommit(true);
+            } catch (SQLException ignored) {
+            }
         }
     }
 
@@ -3015,15 +3735,39 @@ public class DicomDatabase {
      * patientBirthDateから計算)
      */
     private String calculatePatientUID(String patientName, String patientID, Date patientBirthDate) {
-        // HOROS-20240407準拠: patientUIDはpatientName, patientID, patientBirthDateから計算される
-        // 簡易実装: patientIDが存在する場合はそれを使用、なければpatientNameを使用
-        if (patientID != null && !patientID.trim().isEmpty()) {
-            return "PATIENT_" + patientID;
-        } else if (patientName != null && !patientName.trim().isEmpty()) {
-            return "PATIENT_" + patientName;
-        } else {
-            return "PATIENT_UNKNOWN";
+        return createPatientUID(patientName, patientID, patientBirthDate,
+            com.oculus.jj.config.AppPreferences.getBool("database.uidPatientId", true),
+            com.oculus.jj.config.AppPreferences.getBool("database.uidBirthDate", true),
+            com.oculus.jj.config.AppPreferences.getBool("database.uidName", true));
         }
+
+        static String createPatientUID(String patientName, String patientID, Date patientBirthDate,
+            boolean useId, boolean useBirthDate, boolean useName) {
+        java.util.List<String> components = new java.util.ArrayList<>();
+        if (useId) components.add("ID=" + normalizeUIDComponent(patientID));
+        if (useBirthDate) {
+            String birth = patientBirthDate == null ? "" : new java.text.SimpleDateFormat("yyyyMMdd").format(patientBirthDate);
+            components.add("DOB=" + birth);
+        }
+        if (useName) components.add("NAME=" + normalizeUIDComponent(patientName));
+        if (components.isEmpty() || components.stream().allMatch(s -> s.endsWith("="))) return "PATIENT_UNKNOWN";
+
+        if (useId && !useBirthDate && !useName && patientID != null && !patientID.trim().isEmpty()) {
+            return "PATIENT_" + patientID.trim();
+        }
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(String.join("|", components).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder uid = new StringBuilder("PATIENT_");
+            for (int i = 0; i < 16; i++) uid.append(String.format(java.util.Locale.ROOT, "%02x", digest[i]));
+            return uid.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is unavailable", e);
+        }
+    }
+
+    private static String normalizeUIDComponent(String value) {
+        return value == null ? "" : value.trim().replaceAll("\\s+", " ").toUpperCase(java.util.Locale.ROOT);
     }
 
     /**
@@ -3661,8 +4405,14 @@ public class DicomDatabase {
 
                             // HOROS-20240407準拠: if( copyFiles) (2647行目)
                             if (copyFiles) {
-                                // HOROS-20240407準拠: ファイルコピー処理 (2649-2701行目)
-                                // 現時点では、copyFiles=falseの場合のみ実装
+                                java.io.File file = new java.io.File(srcPath);
+                                if (file.exists() && file.isFile()) {
+                                    try {
+                                        copiedFiles.add(copyImportedFile(srcPath));
+                                    } catch (Exception ex) {
+                                        logger.warn("Failed to copy imported file into database: {}", srcPath, ex);
+                                    }
+                                }
                             } else {
                                 // HOROS-20240407準拠: copyFiles=falseの場合 (2703-2730行目)
                                 java.io.File file = new java.io.File(srcPath);
@@ -3739,6 +4489,9 @@ public class DicomDatabase {
                                     // // finalCopiedFiles.size());
                                     final List<Object> finalObjects = idatabase.addFilesAtPaths(finalCopiedFiles, true,
                                             onlyDICOM, true, false, true, true);
+                                    if (finalObjects != null && !finalObjects.isEmpty()) {
+                                        routeImportedImages(finalObjects);
+                                    }
 
                                     // // finalObjects != null ? finalObjects.size() : 0);
 
@@ -3884,6 +4637,123 @@ public class DicomDatabase {
         } catch (Exception e) {
             // エラーは無視するか、適切にログ出力を行う（コンソールへの直接出力は避ける）
         }
+    }
+
+    private String copyImportedFile(String sourcePath) throws java.io.IOException {
+        java.nio.file.Path source = java.nio.file.Paths.get(sourcePath).toRealPath();
+        java.nio.file.Path databaseRoot = java.nio.file.Paths.get(dataDirPath()).toAbsolutePath().normalize();
+        if (source.startsWith(databaseRoot)) return source.toString();
+
+        String parent = source.getParent() == null ? "root" : source.getParent().toString();
+        byte[] digest;
+        try {
+            digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(parent.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new java.io.IOException("SHA-256 is unavailable", e);
+        }
+        StringBuilder folderKey = new StringBuilder();
+        for (int i = 0; i < 8; i++) folderKey.append(String.format(java.util.Locale.ROOT, "%02x", digest[i]));
+        java.nio.file.Path destinationDirectory = databaseRoot.resolve("Imported").resolve(folderKey.toString());
+        java.nio.file.Files.createDirectories(destinationDirectory);
+
+        String fileName = source.getFileName().toString();
+        String stem = fileName;
+        String extension = "";
+        int dot = fileName.lastIndexOf('.');
+        if (dot > 0) {
+            stem = fileName.substring(0, dot);
+            extension = fileName.substring(dot);
+        }
+        java.nio.file.Path destination = destinationDirectory.resolve(fileName);
+        int suffix = 1;
+        while (java.nio.file.Files.exists(destination)) {
+            if (java.nio.file.Files.isSameFile(source, destination)) return destination.toString();
+            destination = destinationDirectory.resolve(stem + "-" + suffix++ + extension);
+        }
+        java.nio.file.Files.copy(source, destination, java.nio.file.StandardCopyOption.COPY_ATTRIBUTES);
+        return destination.toString();
+    }
+
+    private void routeImportedImages(List<Object> importedObjects) {
+        if (!com.oculus.jj.config.AppPreferences.getBool("routing.active", false)) return;
+        String rulesJson = com.oculus.jj.config.AppPreferences.getStr("routing.rules", "");
+        if (rulesJson.trim().isEmpty()) return;
+
+        String[][] rules;
+        try {
+            rules = new com.fasterxml.jackson.databind.ObjectMapper().readValue(rulesJson, String[][].class);
+        } catch (Exception ex) {
+            logger.warn("Cannot parse automatic routing rules", ex);
+            return;
+        }
+        List<DicomNode> nodes = DicomNodeManager.getInstance().getNodes();
+        List<String> failures = new ArrayList<>();
+        for (Object object : importedObjects) {
+            if (!(object instanceof DicomImage)) continue;
+            DicomImage image = (DicomImage) object;
+            String path = image.completePath();
+            if (path == null || path.trim().isEmpty()) continue;
+            for (String[] rule : rules) {
+                if (rule.length < 4 || !Boolean.parseBoolean(rule[0]) || !matchesRoutingFilter(rule[1], image)) continue;
+                DicomNode destination = nodes.stream().filter(node -> routingDestinationMatches(rule[2], node))
+                        .findFirst().orElse(null);
+                if (destination == null) {
+                    failures.add("No DICOM node matches routing destination: " + rule[2]);
+                    continue;
+                }
+                try {
+                    com.oculus.jj.model.DicomService.getInstance().store(destination, new File(path));
+                } catch (Exception ex) {
+                    failures.add(destination.getName() + ": " + ex.getMessage());
+                }
+            }
+        }
+        if (!failures.isEmpty() && com.oculus.jj.config.AppPreferences.getBool("routing.showError", true)) {
+            String message = String.join("\n", failures);
+            javax.swing.SwingUtilities.invokeLater(() -> javax.swing.JOptionPane.showMessageDialog(null, message,
+                    "AutoRouting", javax.swing.JOptionPane.ERROR_MESSAGE));
+        }
+    }
+
+    private boolean routingDestinationMatches(String target, DicomNode node) {
+        if (target == null || node == null) return false;
+        String normalized = target.trim();
+        return normalized.equalsIgnoreCase(node.getName()) || normalized.equalsIgnoreCase(node.getAeTitle())
+                || normalized.equalsIgnoreCase(node.getAddress() + ":" + node.getPort());
+    }
+
+    private boolean matchesRoutingFilter(String filter, DicomImage image) {
+        if (filter == null || filter.trim().isEmpty() || "*".equals(filter.trim())) return true;
+        for (String condition : filter.split("[;,&]")) {
+            String[] pair = condition.trim().split("=", 2);
+            if (pair.length != 2) return false;
+            String actual;
+            switch (pair[0].trim().toLowerCase(java.util.Locale.ROOT)) {
+                case "modality": actual = image.getModality(); break;
+                case "patientid": actual = image.getPatientID(); break;
+                case "studydescription": actual = image.getStudyDescription(); break;
+                case "seriesdescription": actual = image.getSeriesDescription(); break;
+                case "accessionnumber": actual = image.getAccessionNumber(); break;
+                case "studyuid": actual = image.getStudyInstanceUID(); break;
+                default: actual = null; break;
+            }
+            if (actual == null || !routingValueMatches(actual, pair[1].trim())) return false;
+        }
+        return true;
+    }
+
+    static boolean routingValueMatches(String actual, String expected) {
+        String value = actual.toLowerCase(java.util.Locale.ROOT);
+        String pattern = expected.toLowerCase(java.util.Locale.ROOT);
+        if (!pattern.contains("*")) return value.equals(pattern);
+        StringBuilder regex = new StringBuilder("^");
+        for (int i = 0; i < pattern.length(); i++) {
+            char character = pattern.charAt(i);
+            regex.append(character == '*' ? ".*" : java.util.regex.Pattern.quote(String.valueOf(character)));
+        }
+        regex.append('$');
+        return value.matches(regex.toString());
     }
 
     // ========== エンティティ関連メソッド ==========

@@ -2,6 +2,9 @@ package com.oculus.jj.config;
 
 import java.util.prefs.Preferences;
 import java.awt.Color;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 
 /**
  * AppPreferences - アプリケーションの設定管理クラス。
@@ -51,6 +54,12 @@ public class AppPreferences {
     public static final String KEY_DEFAULT_CLUT = "viewers.defaultCLUT";
     public static final String KEY_DEFAULT_OPACITY_TABLE = "viewers.defaultOpacityTable";
     public static final String KEY_SYNC_SERIES_BETWEEN_STUDIES = "viewers.syncSeriesBetweenStudies";
+    public static final String KEY_CLUT_BARS = "viewers.clutBars";
+
+    // === AI assistant preferences ===
+    public static final String KEY_AI_PROVIDER = "ai.provider";
+    public static final String KEY_AI_ENDPOINT = "ai.endpoint";
+    public static final String KEY_AI_MODEL = "ai.model";
 
     // === 3D Viewer preference keys ===
     public static final String KEY_3D_SHADING_ALGORITHM = "3d.shadingAlgorithm";
@@ -106,17 +115,17 @@ public class AppPreferences {
 
     // === Default values ===
     private static final double DEFAULT_3D_RESOLUTION = 0.5;
-    private static final boolean DEFAULT_3D_SHADING = true;
+    private static final boolean DEFAULT_3D_SHADING = false;
     private static final int DEFAULT_ROI_COLOR = Color.YELLOW.getRGB();
 
     /** デフォルトのDICOMフォルダパス */
     // --- Fusion preferences ---
     public static com.oculus.jj.model.FusionImageProcessor.FusionMode getFusionMode() {
-        String modeStr = prefs.get(KEY_FUSION_MODE, "COLOR");
+        String modeStr = prefs.get(KEY_FUSION_MODE, "ALPHA");
         try {
             return com.oculus.jj.model.FusionImageProcessor.FusionMode.valueOf(modeStr);
         } catch (IllegalArgumentException e) {
-            return com.oculus.jj.model.FusionImageProcessor.FusionMode.COLOR;
+            return com.oculus.jj.model.FusionImageProcessor.FusionMode.ALPHA;
         }
     }
 
@@ -130,6 +139,34 @@ public class AppPreferences {
 
     public static void setFusionWeight(double weight) {
         prefs.putDouble(KEY_FUSION_WEIGHT, weight);
+    }
+
+    // --- ROI display options (HOROS-20240407: Display Info Only when ROI Selected / font size) ---
+    /** HOROS準拠: 「選択中のROIのみ情報表示」の切替（デフォルト: 常に表示） */
+    public static boolean isRoiInfoOnlyWhenSelected() {
+        return prefs.getBoolean("roi.infoOnlyWhenSelected", false);
+    }
+
+    public static void setRoiInfoOnlyWhenSelected(boolean b) {
+        prefs.putBoolean("roi.infoOnlyWhenSelected", b);
+    }
+
+    /** HOROS準拠: ROIフォントサイズの倍率（デフォルト1.0、increase/decreaseで±0.25） */
+    public static double getRoiFontScale() {
+        return prefs.getDouble("roi.fontScale", 1.0);
+    }
+
+    public static void setRoiFontScale(double scale) {
+        prefs.putDouble("roi.fontScale", scale);
+    }
+
+    /** HOROS準拠: 新規ROIの既定名（デフォルト "ROI"） */
+    public static String getRoiDefaultName() {
+        return prefs.get("roi.defaultName", "ROI");
+    }
+
+    public static void setRoiDefaultName(String name) {
+        prefs.put("roi.defaultName", name);
     }
 
     // --- Viewer 2D (Use VOI LUT) ---
@@ -382,6 +419,39 @@ public class AppPreferences {
         prefs.putBoolean(KEY_SYNC_SERIES_BETWEEN_STUDIES, sync);
     }
 
+    /** HOROS-20240407準拠: CLUT Bars の表示/非表示 (viewers.clutBars, 既定 false) */
+    public static boolean isClutBarsEnabled() {
+        return prefs.getBoolean(KEY_CLUT_BARS, false);
+    }
+
+    public static void setClutBarsEnabled(boolean enabled) {
+        prefs.putBoolean(KEY_CLUT_BARS, enabled);
+    }
+
+    public static String getAIProvider() {
+        return prefs.get(KEY_AI_PROVIDER, "OLLAMA");
+    }
+
+    public static void setAIProvider(String provider) {
+        prefs.put(KEY_AI_PROVIDER, provider);
+    }
+
+    public static String getAIEndpoint() {
+        return prefs.get(KEY_AI_ENDPOINT, "http://localhost:11434");
+    }
+
+    public static void setAIEndpoint(String endpoint) {
+        prefs.put(KEY_AI_ENDPOINT, endpoint);
+    }
+
+    public static String getAIModel() {
+        return prefs.get(KEY_AI_MODEL, "qwen2.5:7b");
+    }
+
+    public static void setAIModel(String model) {
+        prefs.put(KEY_AI_MODEL, model);
+    }
+
     // --- 3D Viewer ---
     public static int get3DShadingAlgorithmIndex() {
         return prefs.getInt(KEY_3D_SHADING_ALGORITHM, 0);
@@ -524,7 +594,7 @@ public class AppPreferences {
     }
 
     public static boolean isListenerAutoStart() {
-        return prefs.getBoolean(KEY_LISTENER_AUTO_START, false);
+        return prefs.getBoolean(KEY_LISTENER_AUTO_START, true);
     }
 
     public static void setListenerAutoStart(boolean auto) {
@@ -533,7 +603,7 @@ public class AppPreferences {
 
     // --- Web Server ---
     public static int getWebServerPort() {
-        return prefs.getInt(KEY_WEB_SERVER_PORT, 8080);
+        return prefs.getInt(KEY_WEB_SERVER_PORT, 3333);
     }
 
     public static void setWebServerPort(int port) {
@@ -632,5 +702,61 @@ public class AppPreferences {
         } catch (Exception e) {
             // エラーは無視するか、適切にログ出力を行う（コンソールへの直接出力は避ける）
         }
+    }
+
+    public static void resetAll() throws java.util.prefs.BackingStoreException {
+        prefs.clear();
+        prefs.flush();
+    }
+
+    public static void exportAll(File file) throws java.io.IOException, java.util.prefs.BackingStoreException {
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            prefs.exportSubtree(out);
+        }
+    }
+
+    public static void importAll(File file) throws java.io.IOException, java.util.prefs.InvalidPreferencesFormatException {
+        try (FileInputStream in = new FileInputStream(file)) {
+            Preferences.importPreferences(in);
+        }
+    }
+
+    // ============================================================
+    // Generic flat-key helpers (HOROS NSUserDefaults 相当).
+    // 大量の Preference ペイン項目を個別に定数/getter/setter として
+    // 定義する代わりに、キー文字列を直接渡す薄いラッパー。
+    // ============================================================
+    public static boolean getBool(String key, boolean def) {
+        return prefs.getBoolean(key, def);
+    }
+
+    public static void setBool(String key, boolean v) {
+        prefs.putBoolean(key, v);
+    }
+
+    public static int getInt(String key, int def) {
+        return prefs.getInt(key, def);
+    }
+
+    public static void setInt(String key, int v) {
+        prefs.putInt(key, v);
+    }
+
+    public static double getDouble(String key, double def) {
+        String s = prefs.get(key, null);
+        if (s == null) return def;
+        try { return Double.parseDouble(s); } catch (NumberFormatException e) { return def; }
+    }
+
+    public static void setDouble(String key, double v) {
+        prefs.put(key, String.valueOf(v));
+    }
+
+    public static String getStr(String key, String def) {
+        return prefs.get(key, def == null ? "" : def);
+    }
+
+    public static void setStr(String key, String v) {
+        prefs.put(key, v == null ? "" : v);
     }
 }

@@ -99,6 +99,16 @@ public class DCMView extends JPanel {
     // HOROS-20240407準拠: DCMView.h 146行目 - int volumicData;
     protected int volumicData = -1;
 
+    // HOROS-20240407準拠: ImageTiling (ウィンドウ内マルチスライスリング)
+    // HOROS WindowLayoutManager "ImageTiling" 相当。同じ viewer 内で複数フレームをタイル配置する。
+    protected int imageRows = 1;
+    protected int imageCols = 1;
+    protected boolean imageTilingEnabled = false;
+
+    // HOROS-20240407準拠: DCMView.m - CLUT Bars 表示/非表示
+    // Preferences → Viewers → "Keep CLUT Bars when exporting Screen Captures" (viewers.clutBars, 既定 false)
+    protected boolean showClutBars = false;
+
     // HOROS-20240407準拠: DCMView.m 2178行目 - drawLock（Javaではsynchronizedを使用）
     private final Object drawLock = new Object();
 
@@ -226,6 +236,9 @@ public class DCMView extends JPanel {
     protected List<java.awt.geom.Point2D.Float> startRoiPoints = null;
     protected float startTextBoxOffsetX = 0;
     protected float startTextBoxOffsetY = 0;
+
+    // HOROS-20240407準拠: グループ化ROIの共同移動 (groupIDで束ねたROI)
+    protected java.util.Map<com.oculus.jj.model.ROI, java.util.List<java.awt.geom.Point2D.Float>> startGroupPoints = null;
 
     // HOROS-20240407準拠: DCMView.h - sliceFromTo lines
     protected float[][] sliceFromTo = { { Float.POSITIVE_INFINITY, 0, 0 }, { Float.POSITIVE_INFINITY, 0, 0 } };
@@ -391,11 +404,17 @@ public class DCMView extends JPanel {
         // // System.out.println("[DEBUG] DCMView() - annotationType loaded from
         // Preferences: " + annotationType);
 
-        // HOROS-20240407準拠: コンポーネントサイズ変更時にscaleToFitを呼び出す
+        // HOROS-20240407準拠: CLUT Bars の表示/非表示をPreferencesから読み込む
+        // DCMView.m 696行目 - CLUTBARS = [[NSUserDefaults standardUserDefaults]
+        // integerForKey: @"CLUTBARS"];
+        this.showClutBars = com.oculus.jj.config.AppPreferences.isClutBarsEnabled();
+
+        // HOROS-20240407準拠: Preferenceで有効な場合のみサイズ変更時にscaleToFitを呼び出す
         addComponentListener(new java.awt.event.ComponentAdapter() {
             @Override
             public void componentResized(java.awt.event.ComponentEvent e) {
-                if (curDCM != null && !scaleToFitNoReentry) {
+                if (curDCM != null && !scaleToFitNoReentry
+                        && com.oculus.jj.config.AppPreferences.getBool("viewers.scaleFit", true)) {
                     scaleToFit();
                 }
             }
@@ -676,6 +695,20 @@ public class DCMView extends JPanel {
                                         new java.awt.geom.Point2D.Float((float) (p.x + dx), (float) (p.y + dy)));
                             }
                             selectedRoi.setPoints(newPoints);
+
+                            // HOROS-20240407準拠: グループ化されたROIも同じdeltaで移動
+                            if (startGroupPoints != null && !startGroupPoints.isEmpty()) {
+                                for (java.util.Map.Entry<com.oculus.jj.model.ROI, java.util.List<java.awt.geom.Point2D.Float>> e2 : startGroupPoints
+                                        .entrySet()) {
+                                    List<java.awt.geom.Point2D.Float> base = e2.getValue();
+                                    List<java.awt.geom.Point2D.Float> gp = new ArrayList<>();
+                                    for (java.awt.geom.Point2D.Float p : base) {
+                                        gp.add(new java.awt.geom.Point2D.Float((float) (p.x + dx),
+                                                (float) (p.y + dy)));
+                                    }
+                                    e2.getKey().setPoints(gp);
+                                }
+                            }
                         }
 
                         // リアルタイムで統計情報を更新
@@ -733,6 +766,26 @@ public class DCMView extends JPanel {
 
                     float newWW = startWW + dragDx * sensitivity;
                     float newWL = startWL + dragDy * sensitivity;
+
+                    boolean petModality = curDCM != null && ("PT".equalsIgnoreCase(curDCM.getModality())
+                            || "PET".equalsIgnoreCase(curDCM.getModality()));
+                    boolean nmModality = curDCM != null && "NM".equalsIgnoreCase(curDCM.getModality())
+                            && com.oculus.jj.config.AppPreferences.getBool("pet.wmApplyNM", false);
+                    if (petModality || nmModality) {
+                        int windowingMode = com.oculus.jj.config.AppPreferences.getInt("pet.mouseWindowing", 1);
+                        if (windowingMode == 1) {
+                            float minimum = com.oculus.jj.config.AppPreferences.getInt("pet.wmFixedMin", 0);
+                            float maximum = startWL + startWW / 2.0f + dragDy * sensitivity;
+                            newWW = Math.max(1.0f, maximum - minimum);
+                            newWL = minimum + newWW / 2.0f;
+                        } else if (windowingMode == 2) {
+                            float minimum = startWL - startWW / 2.0f + dragDx * sensitivity;
+                            float maximum = startWL + startWW / 2.0f + dragDy * sensitivity;
+                            if (maximum < minimum + 1.0f) maximum = minimum + 1.0f;
+                            newWW = maximum - minimum;
+                            newWL = minimum + newWW / 2.0f;
+                        }
+                    }
 
                     if (newWW < 1)
                         newWW = 1;
@@ -1003,6 +1056,11 @@ public class DCMView extends JPanel {
                                     (float) curDCM.getPixelSpacingY(), imgPt);
                             newRoi.setSourcePix(curDCM);
                             newRoi.setParentView(DCMView.this);
+                            if (com.oculus.jj.config.AppPreferences.getBool("viewers.roiUnnamed", true)) {
+                                newRoi.setName("");
+                            } else {
+                                newRoi.setName(com.oculus.jj.config.AppPreferences.getRoiDefaultName());
+                            }
 
                             if (currentTool == ToolMode.tText) {
                                 // HOROS-20240407: Create with only 1 point and default text
@@ -1109,8 +1167,11 @@ public class DCMView extends JPanel {
                     startRoiPoints = selectedRoi.getPoints();
                     startTextBoxOffsetX = selectedRoi.getTextBoxOffsetX();
                     startTextBoxOffsetY = selectedRoi.getTextBoxOffsetY();
+                    // HOROS-20240407準拠: 選択ROIとgroupIDが同じ他のROIも一緒に動かす
+                    startGroupPoints = collectGroupedROIs(selectedRoi);
                 } else {
                     startRoiPoints = null;
+                    startGroupPoints = null;
                 }
             }
 
@@ -1165,8 +1226,25 @@ public class DCMView extends JPanel {
                         if (db != null) {
                             db.saveROI(selectedRoi, selectedRoi.getSOPInstanceUID(), curDCM.getFrameNumber());
                         }
+
+                        // HOROS-20240407準拠: グループ化されたROIも一緒に移動・保存・統計更新
+                        if (startGroupPoints != null && !startGroupPoints.isEmpty()) {
+                            for (java.util.Map.Entry<com.oculus.jj.model.ROI, java.util.List<java.awt.geom.Point2D.Float>> e2 : startGroupPoints
+                                    .entrySet()) {
+                                com.oculus.jj.model.ROI r2 = e2.getKey();
+                                if (r2.getType() == ToolMode.tOval || r2.getType() == ToolMode.tROI
+                                        || r2.getType() == ToolMode.tCPolygon
+                                        || r2.getType() == ToolMode.tPencil) {
+                                    curDCM.computeROIStatistics(r2);
+                                }
+                                if (db != null) {
+                                    db.saveROI(r2, r2.getSOPInstanceUID(), curDCM.getFrameNumber());
+                                }
+                            }
+                        }
                     }
                     startRoiPoints = null;
+                    startGroupPoints = null;
                 }
 
                 // --- ROI作成中のマウスリリース ---
@@ -1273,6 +1351,31 @@ public class DCMView extends JPanel {
         }
 
         return new java.awt.geom.Point2D.Float(imgX, imgY);
+    }
+
+    /**
+     * HOROS-20240407準拠: groupIDが同じ（選択中・編集可能）のROIを収集する。
+     * ドラッグ開始時に初期点列を保持し、ドラッグ中に同じdeltaで移動させる。
+     *
+     * @param selectedRoi 選択されたROI
+     * @return 選択ROI自身を除く、同じgroupIDを持つROIとその初期点列のマップ
+     *         （対象がなければ空マップ、groupIDが-1なら空）
+     */
+    protected java.util.Map<com.oculus.jj.model.ROI, java.util.List<java.awt.geom.Point2D.Float>> collectGroupedROIs(
+            com.oculus.jj.model.ROI selectedRoi) {
+        java.util.Map<com.oculus.jj.model.ROI, java.util.List<java.awt.geom.Point2D.Float>> map = new java.util.LinkedHashMap<>();
+        if (selectedRoi == null)
+            return map;
+        int gid = selectedRoi.getGroupID();
+        if (gid < 0 || curRoiList == null)
+            return map;
+        for (com.oculus.jj.model.ROI roi : curRoiList) {
+            if (roi == null || roi == selectedRoi)
+                continue;
+            if (roi.getGroupID() == gid && roi.getPoints() != null)
+                map.put(roi, new ArrayList<>(roi.getPoints()));
+        }
+        return map;
     }
 
     /**
@@ -1535,6 +1638,8 @@ public class DCMView extends JPanel {
 
                                     pixToLoad.loadImage();
 
+                                    applyAutomaticSUVConversion(pixToLoad);
+
                                     if (Thread.currentThread().isInterrupted())
                                         return;
 
@@ -1556,6 +1661,7 @@ public class DCMView extends JPanel {
                             backgroundLoadThread.setPriority(Thread.NORM_PRIORITY);
                             backgroundLoadThread.start();
                         } else if (this.curDCM != null) {
+                            applyAutomaticSUVConversion(this.curDCM);
                             // // System.out.println(
                             // // "[DEBUG] DCMView.setIndex() - image already loaded or null
                             // (pixToLoad.getBufferedImageNoLoad()="
@@ -1631,6 +1737,12 @@ public class DCMView extends JPanel {
                 e.printStackTrace();
             }
         }
+    }
+
+    private void applyAutomaticSUVConversion(DicomPix pix) {
+        if (pix == null || !com.oculus.jj.config.AppPreferences.getBool("pet.suvAuto", false)
+                || !pix.hasSUV() || pix.isSUVConverted()) return;
+        pix.setSUVConverted(true);
     }
 
     /**
@@ -1914,13 +2026,20 @@ public class DCMView extends JPanel {
 
         // HOROS-20240407準拠: マウスホイールの回転量を取得
         int rotation = e.getWheelRotation();
+        if (com.oculus.jj.config.AppPreferences.getBool("viewers.reverseScroll", true)) {
+            rotation = -rotation;
+        }
 
         // HOROS-20240407準拠: DCMView.m scrollWheel: 修飾キーによる挙動の分岐
         if (e.isAltDown()) {
             // ALTキー (macOSではOptionキー相当): ズーム処理
-            // Horosではマウス位置へのズームを試みるが、ここではシンプルにスケール値を変更
             float incValue = -rotation * (scaleValue * 0.1f); // 現在のスケールに対して10%ずつ増減
-            setScaleValue(scaleValue + incValue);
+            float newScale = scaleValue + incValue;
+            if (com.oculus.jj.config.AppPreferences.getBool("viewers.zoomAroundMouse", true)) {
+                setScaleValueAtPoint(newScale, e.getPoint());
+            } else {
+                setScaleValue(newScale);
+            }
             sendSyncMessageZoom(scaleValue);
             repaint();
             return;
@@ -1955,9 +2074,7 @@ public class DCMView extends JPanel {
         }
 
         // HOROS-20240407準拠: DCMView.m scrollWheel: 5019-5023行目の画像インデックス範囲チェック
-        // loopScrollWheel設定でループするかクランプするかを制御
-        // デフォルトはtrue（ループする）
-        boolean loopScrollWheel = true; // TODO: ユーザー設定から取得
+        boolean loopScrollWheel = com.oculus.jj.config.AppPreferences.getBool("viewers.loopSeries", false);
 
         if (dcmPixList.size() > 3 && loopScrollWheel) {
             // HOROS-20240407準拠: 画像数が3より多く、loopScrollWheelが有効な場合はループ
@@ -1979,6 +2096,20 @@ public class DCMView extends JPanel {
         // HOROS-20240407準拠: DCMView.m scrollWheel: 5122行目
         // inc（移動量）を渡すことで、相対同期（REL）などが正しく動作するようにする
         sendSyncMessage(inc);
+    }
+
+    private void setScaleValueAtPoint(float requestedScale, java.awt.Point point) {
+        if (curDCM == null) {
+            setScaleValue(requestedScale);
+            return;
+        }
+        float nextScale = Math.max(0.01f, Math.min(100.0f, requestedScale));
+        float pixelRatio = (float) curDCM.getPixelRatio();
+        float imageOffsetX = (point.x - getWidth() / 2.0f - origin.x) / scaleValue;
+        float imageOffsetY = (point.y - getHeight() / 2.0f - origin.y) / (scaleValue * pixelRatio);
+        origin.x = Math.round(point.x - getWidth() / 2.0f - imageOffsetX * nextScale);
+        origin.y = Math.round(point.y - getHeight() / 2.0f - imageOffsetY * nextScale * pixelRatio);
+        setScaleValue(nextScale);
     }
 
     /**
@@ -2136,6 +2267,9 @@ public class DCMView extends JPanel {
     /**
      * paintComponent - 画像を描画
      * HOROS-20240407準拠: DCMView.m（OpenGL描画の代わりにJava Swingで実装）
+     *
+     * ImageTiling が有効な場合、同じ viewer 内で複数フレームを grid (imageRows × imageCols)
+     * にタイル配置して描画する。
      */
     @Override
     protected void paintComponent(Graphics g) {
@@ -2173,146 +2307,316 @@ public class DCMView extends JPanel {
                 // // // + ", frontMost: " + frontMost);
             }
 
-            // アンチエイリアスと高品質スケーリングを有効化 (HOROS-20240407準拠の美しさ)
-            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+            boolean highQualityZoom = com.oculus.jj.config.AppPreferences.getBool("viewers.hqZoom", true);
+            boolean noInterpolation = com.oculus.jj.config.AppPreferences.getBool("viewers.noInterpZoom", true);
+            Object interpolation = highQualityZoom
+                    ? RenderingHints.VALUE_INTERPOLATION_BICUBIC
+                    : noInterpolation ? RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR
+                    : RenderingHints.VALUE_INTERPOLATION_BILINEAR;
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, interpolation);
             g2d.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
             g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g2d.setRenderingHint(RenderingHints.KEY_COLOR_RENDERING, RenderingHints.VALUE_COLOR_RENDER_QUALITY);
             g2d.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
 
-            // 画像の読み込み状態を確認 (非同期読み込みを待たない)
-            // HOROS-20240407準拠: blendWindows/ActivateBlending - 融合オーバーレイがある場合は融合画像を描画
-            java.awt.image.BufferedImage image = curDCM.hasFusion()
-                    ? curDCM.getFusedOverlay()
-                    : curDCM.getBufferedImageNoLoad();
-            if (image == null) {
-                image = curDCM.getBufferedImageNoLoad();
+            // ImageTiling が有効で複数画像を配置する場合
+            if (imageTilingEnabled && dcmPixList != null && dcmPixList.size() > 1) {
+                drawImageTiling(g2d, getWidth(), getHeight());
+                return;
             }
 
-            if (image != null) {
-                int panelWidth = getWidth();
-                int panelHeight = getHeight();
-                int imageWidth = image.getWidth();
-                int imageHeight = image.getHeight();
+            // 通常モード: 単一画像描画
+            drawSingleImage(g2d, getWidth(), getHeight(), curDCM, curImage);
 
-                if (imageWidth > 0 && imageHeight > 0) {
-                    // HOROS-20240407準拠: scaleValueとoriginを使用して描画
-                    float pixelRatio = (float) curDCM.getPixelRatio();
-                    int scaledWidth = (int) (imageWidth * scaleValue);
-                    int scaledHeight = (int) (imageHeight * scaleValue * pixelRatio);
-
-                    // originを考慮した描画位置
-                    int x = (panelWidth - scaledWidth) / 2 + origin.x;
-                    int y = (panelHeight - scaledHeight) / 2 + origin.y;
-
-                    // 背景色を設定
-                    if (whiteBackground) {
-                        g2d.setColor(java.awt.Color.WHITE);
-                    } else {
-                        g2d.setColor(java.awt.Color.BLACK);
-                    }
-                    g2d.fillRect(0, 0, panelWidth, panelHeight);
-
-                    // --- 画像の反転・描画処理 ---
-                    int dx1 = x;
-                    int dy1 = y;
-                    int dx2 = x + scaledWidth;
-                    int dy2 = y + scaledHeight;
-
-                    int sx1 = 0;
-                    int sy1 = 0;
-                    int sx2 = imageWidth;
-                    int sy2 = imageHeight;
-
-                    if (xFlipped) {
-                        // 左右反転: 描画先のX座標の開始と終了を入れ替える
-                        int tmp = dx1;
-                        dx1 = dx2;
-                        dx2 = tmp;
-                    }
-                    if (yFlipped) {
-                        // 上下反転: 描画先のY座標の開始と終了を入れ替える
-                        int tmp = dy1;
-                        dy1 = dy2;
-                        dy2 = tmp;
-                    }
-
-                    // 画像を描画 (反転対応版)
-                    g2d.drawImage(image, dx1, dy1, dx2, dy2, sx1, sy1, sx2, sy2, null);
-
-                    // --- ROIの表示 ---
-                    // HOROS-20240407準拠: 座標変換を考慮してROIを描画
-                    // ROIを描画する前に、画像スケールとオフセットを考慮したGraphics2D状態を作成
-                    Graphics2D roiG2d = (Graphics2D) g2d.create();
-                    try {
-                        roiG2d.translate(x, y);
-
-                        // HOROS-20240407準拠: 反転時の座標変換を適用
-                        if (xFlipped) {
-                            roiG2d.translate(scaledWidth, 0);
-                            roiG2d.scale(-1, 1);
-                        }
-                        if (yFlipped) {
-                            roiG2d.translate(0, scaledHeight);
-                            roiG2d.scale(1, -1);
-                        }
-
-                        // 基本スケール (画像座標系 0,0 - width,height に変換)
-                        roiG2d.scale(scaleValue, scaleValue * pixelRatio);
-
-                        // ズームアウト時に線が細くなりすぎないようにストロークを調整
-                        // 画面上で約1.5ピクセル程度に見えるようにする
-                        float baseStrokeWidth = 1.5f / scaleValue;
-                        roiG2d.setStroke(new BasicStroke(baseStrokeWidth));
-
-                        if (is2DViewer()) {
-                            drawROI(roiG2d);
-                        }
-                    } finally {
-                        roiG2d.dispose();
-                    }
-
-                    // HOROS-20240407準拠: 境界線の描画
-                    drawBorders(g2d, panelWidth, panelHeight, x, y, scaledWidth, scaledHeight);
-
-                    // HOROS-20240407準拠: 同期ラインの描画 (drawCrossLines)
-                    // アノテーション設定に関わらず同期ラインは表示する (交差線を表示するため)
-                    drawSyncLines(g2d, panelWidth, panelHeight, x, y, scaledWidth, scaledHeight);
-
-                    // HOROS-20240407準拠: アノテーションと定規の描画
-                    if (annotationType != annotNone) {
-                        if (annotationType >= annotBase) {
-                            drawRuler(g2d, panelWidth, panelHeight, x, y, scaledWidth, scaledHeight);
-                        }
-                        drawTextualData(g2d, panelWidth, panelHeight);
-                    }
-                }
-            } else {
-                // 画像が読み込まれていない場合でも背景と「選択枠(赤)」は描画する
-                int panelWidth = getWidth();
-                int panelHeight = getHeight();
-                if (whiteBackground) {
-                    g2d.setColor(java.awt.Color.WHITE);
-                } else {
-                    g2d.setColor(java.awt.Color.BLACK);
-                }
-                g2d.fillRect(0, 0, panelWidth, panelHeight);
-
-                // 画像がない場合の境界線描画 (x, yなどは0扱いで赤枠のみ描画される)
-                drawBorders(g2d, panelWidth, panelHeight, 0, 0, 0, 0);
+            // CLUT Bar の描画 (Preferences "Keep CLUT Bars" が有効な場合)
+            if (showClutBars && curDCM != null) {
+                drawClutBar(g2d, getWidth(), getHeight(), curDCM);
             }
-                // --- シャッターオーバーレイ描画 ---
-                if (shutterTool != null && shutterTool.isActive()) {
-                    java.awt.Graphics2D overlayG2d = (java.awt.Graphics2D) g2d.create();
-                    try {
-                        shutterTool.paintOverlay(overlayG2d);
-                    } finally {
-                        overlayG2d.dispose();
-                    }
-                }
 
         } finally {
             g2d.dispose();
+        }
+    }
+
+    /**
+     * CLUT Bar を描画
+     * HOROS-20240407準拠: DCMView.m - CLUTBARS 関連の描画ロジック
+     * カラーグラデーションバーとWL/WWのマーカーを表示する。
+     */
+    private void drawClutBar(Graphics2D g2d, int panelWidth, int panelHeight, DicomPix dcPix) {
+        if (dcPix == null) return;
+
+        // CLUTバーの設定
+        int barWidth = 20;
+        int barHeight = 120;
+        int margin = 10;
+
+        // 右下隅に配置
+        int x = panelWidth - barWidth - margin;
+        int y = panelHeight - barHeight - margin;
+
+        // バー背景
+        g2d.setColor(new Color(0.0f, 0.0f, 0.0f, 0.7f));
+        g2d.fillRect(x, y, barWidth, barHeight);
+
+        // CLUT LUTを取得
+        int[] clut = dcPix.getCLUTLUT();
+        if (clut == null) {
+            // CLUTが設定されていない場合はグレーグラデーションを描画
+            for (int i = 0; i < barHeight; i++) {
+                int gray = i * 255 / barHeight;
+                g2d.setColor(new Color(gray, gray, gray));
+                g2d.fillRect(x, y + i, barWidth, 1);
+            }
+        } else {
+            // CLUT LUTを使ってカラーグラデーションを描画
+            for (int i = 0; i < barHeight; i++) {
+                int lutIndex = i * 255 / barHeight;
+                int rgb = clut[lutIndex];
+                g2d.setColor(new Color((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF));
+                g2d.fillRect(x, y + i, barWidth, 1);
+            }
+        }
+
+        // WL/WWマーカーを描画
+        float wl = dcPix.getWindowLevel();
+        float ww = dcPix.getWindowWidth();
+
+        // WLの位置を計算 (0-255の範囲にマップ)
+        float wlPos = (wl + ww / 2.0f) / ww * barHeight;
+        wlPos = Math.max(0, Math.min(barHeight, wlPos));
+
+        // WLマーカー（白いライン）
+        g2d.setColor(java.awt.Color.WHITE);
+        g2d.drawLine(x, y + (int) wlPos, x + barWidth, y + (int) wlPos);
+
+        // WW幅を示すマーカー（黄色いライン、WL ± WW/2 の位置）
+        if (ww > 0) {
+            float wwLow = (wl - ww / 2.0f) / ww * barHeight;
+            float wwHigh = (wl + ww / 2.0f) / ww * barHeight;
+            wwLow = Math.max(0, Math.min(barHeight, wwLow));
+            wwHigh = Math.max(0, Math.min(barHeight, wwHigh));
+
+            g2d.setColor(new Color(1.0f, 1.0f, 0.0f)); // 黄色
+            g2d.drawLine(x, y + (int) wwLow, x + barWidth, y + (int) wwLow);
+            g2d.drawLine(x, y + (int) wwHigh, x + barWidth, y + (int) wwHigh);
+        }
+
+        // バーの枠線
+        g2d.setColor(new Color(0.5f, 0.5f, 0.5f, 0.8f));
+        g2d.drawRect(x, y, barWidth, barHeight);
+
+        // WL/WWテキスト表示
+        g2d.setColor(java.awt.Color.WHITE);
+        g2d.setFont(new java.awt.Font("Dialog", 1, 10));
+        String wlText = String.format("WL: %.0f", wl);
+        String wwText = String.format("WW: %.0f", ww);
+        g2d.drawString(wlText, x - 60, y + 12);
+        g2d.drawString(wwText, x - 60, y + 25);
+    }
+
+    /**
+     * 単一画像の描画処理（従来の paintComponent 内の画像描画ロジックを抽出）。
+     */
+    private void drawSingleImage(Graphics2D g2d, int panelWidth, int panelHeight, DicomPix dcPix,
+            int imageIndex) {
+        // 画像の読み込み状態を確認 (非同期読み込みを待たない)
+        // HOROS-20240407準拠: blendWindows/ActivateBlending - 融合オーバーレイがある場合は融合画像を描画
+        java.awt.image.BufferedImage image = dcPix.hasFusion()
+                ? dcPix.getFusedOverlay()
+                : dcPix.getBufferedImageNoLoad();
+        if (image == null) {
+            image = dcPix.getBufferedImageNoLoad();
+        }
+
+        if (image != null) {
+            int imageWidth = image.getWidth();
+            int imageHeight = image.getHeight();
+
+            if (imageWidth > 0 && imageHeight > 0) {
+                // HOROS-20240407準拠: scaleValueとoriginを使用して描画
+                float pixelRatio = (float) dcPix.getPixelRatio();
+                int scaledWidth = (int) (imageWidth * scaleValue);
+                int scaledHeight = (int) (imageHeight * scaleValue * pixelRatio);
+
+                // originを考慮した描画位置
+                int x = (panelWidth - scaledWidth) / 2 + origin.x;
+                int y = (panelHeight - scaledHeight) / 2 + origin.y;
+
+                // 背景色を設定 (fillRectは呼び出し元で済むためスキップ)
+                // --- 画像の反転・描画処理 ---
+                int dx1 = x;
+                int dy1 = y;
+                int dx2 = x + scaledWidth;
+                int dy2 = y + scaledHeight;
+
+                int sx1 = 0;
+                int sy1 = 0;
+                int sx2 = imageWidth;
+                int sy2 = imageHeight;
+
+                if (xFlipped) {
+                    // 左右反転: 描画先のX座標の開始と終了を入れ替える
+                    int tmp = dx1;
+                    dx1 = dx2;
+                    dx2 = tmp;
+                }
+                if (yFlipped) {
+                    // 上下反転: 描画先のY座標の開始と終了を入れ替える
+                    int tmp = dy1;
+                    dy1 = dy2;
+                    dy2 = tmp;
+                }
+
+                // 画像を描画 (反転対応版)
+                g2d.drawImage(image, dx1, dy1, dx2, dy2, sx1, sy1, sx2, sy2, null);
+
+                // --- セグメンテーションオーバーレイ (HOROS Grow Region 2D連動表示) ---
+                if (dcPix.hasSegOverlay()) {
+                    java.awt.image.BufferedImage segImg = dcPix.getSegOverlayImage();
+                    if (segImg != null) {
+                        // メイン画像と同じ座標変換（反転対応）で描画
+                        g2d.drawImage(segImg, dx1, dy1, dx2, dy2,
+                                0, 0, segImg.getWidth(), segImg.getHeight(), null);
+                    }
+                }
+
+                // --- ROIの表示 ---
+                // HOROS-20240407準拠: 座標変換を考慮してROIを描画
+                // ROIを描画する前に、画像スケールとオフセットを考慮したGraphics2D状態を作成
+                Graphics2D roiG2d = (Graphics2D) g2d.create();
+                try {
+                    roiG2d.translate(x, y);
+
+                    // HOROS-20240407準拠: 反転時の座標変換を適用
+                    if (xFlipped) {
+                        roiG2d.translate(scaledWidth, 0);
+                        roiG2d.scale(-1, 1);
+                    }
+                    if (yFlipped) {
+                        roiG2d.translate(0, scaledHeight);
+                        roiG2d.scale(1, -1);
+                    }
+
+                    // 基本スケール (画像座標系 0,0 - width,height に変換)
+                    roiG2d.scale(scaleValue, scaleValue * pixelRatio);
+
+                    // ズームアウト時に線が細くなりすぎないようにストロークを調整
+                    // 画面上で約1.5ピクセル程度に見えるようにする
+                    float baseStrokeWidth = 1.5f / scaleValue;
+                    roiG2d.setStroke(new BasicStroke(baseStrokeWidth));
+
+                    if (is2DViewer()) {
+                        drawROI(roiG2d);
+                    }
+                } finally {
+                    roiG2d.dispose();
+                }
+
+                // HOROS-20240407準拠: 境界線の描画
+                drawBorders(g2d, panelWidth, panelHeight, x, y, scaledWidth, scaledHeight);
+
+                // HOROS-20240407準拠: 同期ラインの描画 (drawCrossLines)
+                // アノテーション設定に関わらず同期ラインは表示する (交差線を表示するため)
+                drawSyncLines(g2d, panelWidth, panelHeight, x, y, scaledWidth, scaledHeight);
+
+                // HOROS-20240407準拠: アノテーションと定規の描画
+                if (annotationType != annotNone) {
+                    if (annotationType >= annotBase) {
+                        drawRuler(g2d, panelWidth, panelHeight, x, y, scaledWidth, scaledHeight);
+                    }
+                    drawTextualData(g2d, panelWidth, panelHeight);
+                }
+            }
+        } else {
+            // 画像が読み込まれていない場合でも背景と「選択枠(赤)」は描画する
+            drawBorders(g2d, panelWidth, panelHeight, 0, 0, 0, 0);
+        }
+    }
+
+    /**
+     * ImageTiling: 同じ viewer 内で複数フレームを grid (imageRows × imageCols)
+     * にタイル配置して描画する。
+     */
+    private void drawImageTiling(Graphics2D g2d, int panelWidth, int panelHeight) {
+        if (dcmPixList == null || dcmPixList.isEmpty()) {
+            return;
+        }
+
+        // 表示対象の画像インデックスを取得 (curImage から開始、grid 順)
+        List<Integer> indices = new ArrayList<>();
+        int totalCells = imageRows * imageCols;
+        int listSize = dcmPixList.size();
+        for (int i = 0; i < totalCells; i++) {
+            int idx = (curImage + i) % listSize;
+            indices.add(idx);
+        }
+
+        // タイル領域を計算 (間隔 4px)
+        int cellWidth = panelWidth / imageCols;
+        int cellHeight = panelHeight / imageRows;
+
+        for (int r = 0; r < imageRows; r++) {
+            for (int c = 0; c < imageCols; c++) {
+                int idx = indices.get(r * imageCols + c);
+                DicomPix pix = dcmPixList.get(idx);
+
+                // 各セルの描画領域
+                int cx = c * cellWidth;
+                int cy = r * cellHeight;
+                int cw = cellWidth - 4;
+                int ch = cellHeight - 4;
+
+                // セル背景を塗りつぶす
+                g2d.setColor(java.awt.Color.BLACK);
+                g2d.fillRect(cx + 2, cy + 2, cw, ch);
+
+                // セル内で画像を描画 (scaleValue はグローバル値、各セルに自動フィットさせるため調整)
+                java.awt.image.BufferedImage image = pix.hasFusion()
+                        ? pix.getFusedOverlay()
+                        : pix.getBufferedImageNoLoad();
+                if (image == null) {
+                    image = pix.getBufferedImageNoLoad();
+                }
+                if (image == null || image.getWidth() <= 0 || image.getHeight() <= 0) {
+                    continue;
+                }
+
+                int imgW = image.getWidth();
+                int imgH = image.getHeight();
+                float pixelRatio = (float) pix.getPixelRatio();
+
+                // セルにフィットさせるスケール計算
+                float scaleW = (float) cw / imgW;
+                float scaleH = (float) ch / (imgH * pixelRatio);
+                float cellScale = Math.min(scaleW, scaleH) * scaleValue;
+                if (cellScale <= 0) {
+                    cellScale = 0.1f;
+                }
+
+                int scaledW = (int) (imgW * cellScale);
+                int scaledH = (int) (imgH * cellScale * pixelRatio);
+
+                int dx = cx + 2 + (cw - scaledW) / 2;
+                int dy = cy + 2 + (ch - scaledH) / 2;
+
+                g2d.drawImage(image, dx, dy, dx + scaledW, dy + scaledH,
+                        0, 0, imgW, imgH, null);
+
+                // ROI 描画 (セル内で簡易描画)
+                Graphics2D roiG2d = (Graphics2D) g2d.create();
+                try {
+                    roiG2d.translate(dx, dy);
+                    roiG2d.scale(cellScale, cellScale * pixelRatio);
+                    float baseStrokeWidth = 1.5f / cellScale;
+                    roiG2d.setStroke(new BasicStroke(baseStrokeWidth));
+                    if (is2DViewer()) {
+                        drawROI(roiG2d);
+                    }
+                } finally {
+                    roiG2d.dispose();
+                }
+            }
         }
     }
 
@@ -2338,8 +2642,8 @@ public class DCMView extends JPanel {
 
         // HOROS-20240407準拠: DCMView.m 9309行目付近 - OVERFLOWLINES
         // 黄緑の点線枠を表示（画像がはみ出している場合のみ）
-        java.util.prefs.Preferences prefs = java.util.prefs.Preferences.userNodeForPackage(DCMView.class);
-        boolean overflowLines = prefs.getBoolean("OVERFLOWLINES", true);
+        // Preferences → Viewers → "Display Overflow Lines" (viewers.overflowLines, 既定 true)
+        boolean overflowLines = com.oculus.jj.config.AppPreferences.getBool("viewers.overflowLines", true);
 
         if (overflowLines) {
             boolean isOverflow = imageX < 0 || imageY < 0 || (imageX + scaledWidth) > panelWidth
@@ -2614,8 +2918,7 @@ public class DCMView extends JPanel {
                         int yPos = (int) mouseYPos;
                         if (xPos >= 0 && xPos < curDCM.getPwidth() && yPos >= 0 && yPos < curDCM.getPheight()) {
                             pixelValue = curDCM.getPixelValueX(xPos, yPos);
-                            // HOROS-20240407準拠: DCMView.m 8338-8339行目 - SUVConvertedの場合は"SUV"を表示
-                            // TODO: SUVConvertedの判定を実装
+                            if (curDCM.isSUVConverted()) pixelUnit = "SUV"; // Display "SUV" if converted
                         }
                     } catch (Exception e) {
                         pixelValue = 0.0f;

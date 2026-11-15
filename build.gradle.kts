@@ -48,7 +48,9 @@ dependencies {
     implementation("org.dcm4che:dcm4che-imageio-rle:5.34.1")
     implementation("org.weasis.core:weasis-core-img:4.12.2")
     implementation("org.dcm4che:dcm4che-net:5.34.1")
-    // SwingX
+    // JmDNS Bonjour service discovery
+    implementation("org.jmdns:jmdns:3.6.1")
+    // SwingX (TreeTable support for HOROS-like outline view)
     implementation("org.swinglabs.swingx:swingx-all:1.6.5-1")
     // Database (Java 8 & Legacy OS X dyld compatible)
     implementation("org.xerial:sqlite-jdbc:3.41.2.2")
@@ -73,6 +75,7 @@ dependencies {
     implementation("org.lwjglx:lwjgl3-awt:0.1.8")
     // Testing
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.1")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.10.1")
 }
 
 application {
