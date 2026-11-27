@@ -7,6 +7,8 @@ import org.dcm4che3.data.UID;
 import org.dcm4che3.net.*;
 import org.dcm4che3.net.pdu.AAssociateRQ;
 import org.dcm4che3.net.pdu.PresentationContext;
+import org.dcm4che3.net.service.BasicCEchoSCP;
+import org.dcm4che3.net.service.DicomServiceRegistry;
 import org.dcm4che3.net.IncompatibleConnectionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,41 +39,112 @@ public class DicomService {
 
     private final Device device = new Device("OculusJJ");
     private final Connection conn = new Connection();
+    private final Connection scuConn = new Connection();
     private final ApplicationEntity ae = new ApplicationEntity();
     private final ExecutorService executorService = Executors.newCachedThreadPool();
+    private final ScheduledExecutorService scheduledExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "DICOM-Device-Scheduler");
+        t.setDaemon(true);
+        return t;
+    });
     private ScheduledExecutorService incomingImportScheduler;
     private boolean listenerStarted;
+    private volatile String lastListenerError;
+    private volatile String lastStoreError;
+    private final java.util.concurrent.atomic.AtomicInteger scpCalls = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger scpSaved = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger scpSkippedExists = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger scpErrors = new java.util.concurrent.atomic.AtomicInteger();
+
+    public void resetScpStats() {
+        scpCalls.set(0);
+        scpSaved.set(0);
+        scpSkippedExists.set(0);
+        scpErrors.set(0);
+    }
+
+    public void recordScpCall() { scpCalls.incrementAndGet(); }
+    public void recordScpSaved() { scpSaved.incrementAndGet(); }
+    public void recordScpSkipped() { scpSkippedExists.incrementAndGet(); }
+    public void recordScpError() { scpErrors.incrementAndGet(); }
+
+    public String getScpStats() {
+        return String.format("calls=%d, saved=%d, skipped=%d, err=%d",
+                scpCalls.get(), scpSaved.get(), scpSkippedExists.get(), scpErrors.get());
+    }
 
     private DicomService() {
+        String initialAet = DicomNodeManager.getInstance().getLocalAET();
+        if (initialAet == null || initialAet.trim().isEmpty()) {
+            initialAet = "OCULUSJJ";
+        }
+        ae.setAETitle(initialAet);
+        ae.setAssociationInitiator(true);
+        ae.setAssociationAcceptor(true);
+
         device.addConnection(conn);
+        device.addConnection(scuConn);
         device.addApplicationEntity(ae);
         ae.addConnection(conn);
+        ae.addConnection(scuConn);
         device.setExecutor(executorService);
+        device.setScheduledExecutor(scheduledExecutor);
 
-        ae.setAETitle(DicomNodeManager.getInstance().getLocalAET());
-
-        // C-STORE SCPの登録
-        String[] ts = {
-                UID.ImplicitVRLittleEndian,
-                UID.ExplicitVRLittleEndian,
-                UID.JPEGBaseline8Bit,
-                UID.JPEGLosslessSV1,
-                UID.JPEGLSLossless,
-                UID.JPEG2000Lossless,
-                UID.RLELossless
-        };
+        // C-ECHO / C-STORE SCPの登録（任意のSOP Class / Transfer Syntaxを受信保存可能にする）
         ae.addTransferCapability(
-                new TransferCapability(null, "*", TransferCapability.Role.SCP, ts));
-        device.setDimseRQHandler(new DicomStoreSCP("*"));
+                new TransferCapability(null, UID.Verification, TransferCapability.Role.SCP, "*"));
+        ae.addTransferCapability(
+                new TransferCapability(null, "*", TransferCapability.Role.SCP, "*"));
+        DicomServiceRegistry serviceRegistry = new DicomServiceRegistry();
+        serviceRegistry.addDicomService(new BasicCEchoSCP());
+        serviceRegistry.addDicomService(new DicomStoreSCP("*"));
+        device.setDimseRQHandler(serviceRegistry);
+    }
+
+    public boolean isListenerStarted() {
+        return listenerStarted;
+    }
+
+    public String getLastListenerError() {
+        return lastListenerError;
+    }
+
+    public void setLastListenerError(String err) {
+        this.lastListenerError = err;
+    }
+
+    public void setLastStoreError(String err) {
+        this.lastStoreError = err;
+    }
+
+    private synchronized String ensureLocalAET() {
+        String targetAet = DicomNodeManager.getInstance().getLocalAET();
+        if (targetAet == null || targetAet.trim().isEmpty()) {
+            targetAet = "OCULUSJJ";
+        }
+        if (!targetAet.equals(ae.getAETitle()) || ae.getDevice() == null) {
+            if (ae.getDevice() != null) {
+                device.removeApplicationEntity(ae);
+            }
+            ae.setAETitle(targetAet);
+            device.addApplicationEntity(ae);
+        }
+        return targetAet;
     }
 
     public synchronized void startListener(int port) throws IOException, GeneralSecurityException {
-        if (listenerStarted)
-            return;
-        ae.setAETitle(DicomNodeManager.getInstance().getLocalAET());
+        if (listenerStarted) {
+            ensureLocalAET();
+            if (conn.getPort() == port) {
+                return;
+            }
+            stopListener();
+        }
+        ensureLocalAET();
         conn.setPort(port);
         device.bindConnections();
         listenerStarted = true;
+        lastListenerError = null;
         int intervalSeconds = Math.max(1, Math.min(3600,
                 com.oculus.jj.config.AppPreferences.getInt("listener.checkInterval", 3)));
         incomingImportScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -125,20 +198,20 @@ public class DicomService {
         // // logger.info("Starting C-ECHO to {}:{}", remoteNode.getAddress(),
         // remoteNode.getPort());
 
-        DicomNodeManager manager = DicomNodeManager.getInstance();
-        ae.setAETitle(manager.getLocalAET());
+        ensureLocalAET();
 
         AAssociateRQ rq = new AAssociateRQ();
         rq.setCalledAET(remoteNode.getAeTitle());
         rq.addPresentationContext(new PresentationContext(1, UID.Verification, UID.ImplicitVRLittleEndian));
 
-        Association association = ae.connect(new Connection(null, remoteNode.getAddress(), remoteNode.getPort()), rq);
+        Association association = ae.connect(scuConn, new Connection(null, remoteNode.getAddress(), remoteNode.getPort()), rq);
         try {
             association.cecho().next();
             return true;
         } finally {
             if (association.isReadyForDataTransfer()) {
                 association.release();
+                association.waitForSocketClose();
             }
         }
     }
@@ -152,8 +225,7 @@ public class DicomService {
         // remoteNode.getPort());
         final List<Attributes> results = new ArrayList<>();
 
-        DicomNodeManager manager = DicomNodeManager.getInstance();
-        ae.setAETitle(manager.getLocalAET());
+        ensureLocalAET();
 
         AAssociateRQ rq = new AAssociateRQ();
         rq.setCalledAET(remoteNode.getAeTitle());
@@ -161,13 +233,13 @@ public class DicomService {
         rq.addPresentationContext(
                 new PresentationContext(1, UID.StudyRootQueryRetrieveInformationModelFind, UID.ImplicitVRLittleEndian));
 
-        Association association = ae.connect(new Connection(null, remoteNode.getAddress(), remoteNode.getPort()), rq);
+        Association association = ae.connect(scuConn, new Connection(null, remoteNode.getAddress(), remoteNode.getPort()), rq);
         try {
             DimseRSPHandler rspHandler = new DimseRSPHandler(association.nextMessageID()) {
                 @Override
                 public void onDimseRSP(Association as, Attributes cmd, Attributes data) {
                     super.onDimseRSP(as, cmd, data);
-                    int status = cmd.getInt(0x00080160, -1); // Status
+                    int status = cmd.getInt(0x00000900, -1); // Status
                     if (status == 0xFF00 || status == 0xFF01) { // Pending
                         if (data != null) {
                             results.add(new Attributes(data));
@@ -180,6 +252,7 @@ public class DicomService {
         } finally {
             if (association.isReadyForDataTransfer()) {
                 association.release();
+                association.waitForSocketClose();
             }
         }
 
@@ -187,15 +260,41 @@ public class DicomService {
     }
 
     /**
+     * C-MOVE 実行結果サマリー
+     */
+    public static class MoveResult {
+        public final int status;
+        public final int completed;
+        public final int failed;
+        public final int warning;
+        public final String storeError;
+
+        public MoveResult(int status, int completed, int failed, int warning, String storeError) {
+            this.status = status;
+            this.completed = completed;
+            this.failed = failed;
+            this.warning = warning;
+            this.storeError = storeError;
+        }
+    }
+
+    /**
      * C-MOVE 実行
      */
     public void move(DicomNode remoteNode, String studyInstanceUID)
             throws IOException, InterruptedException, IncompatibleConnectionException, GeneralSecurityException {
+        moveWithResult(remoteNode, studyInstanceUID);
+    }
+
+    /**
+     * C-MOVE 実行（結果サマリー付き）
+     */
+    public MoveResult moveWithResult(DicomNode remoteNode, String studyInstanceUID)
+            throws IOException, InterruptedException, IncompatibleConnectionException, GeneralSecurityException {
         if (studyInstanceUID != null) {
             studyInstanceUID = studyInstanceUID.trim();
         }
-        DicomNodeManager manager = DicomNodeManager.getInstance();
-        ae.setAETitle(manager.getLocalAET());
+        String localAet = ensureLocalAET();
 
         Attributes keys = new Attributes();
         keys.setString(0x00080052, VR.CS, "STUDY"); // QueryRetrieveLevel
@@ -206,26 +305,37 @@ public class DicomService {
         rq.addPresentationContext(
                 new PresentationContext(1, UID.StudyRootQueryRetrieveInformationModelMove, UID.ImplicitVRLittleEndian));
 
-        Association association = ae.connect(new Connection(null, remoteNode.getAddress(), remoteNode.getPort()), rq);
+        Association association = ae.connect(scuConn, new Connection(null, remoteNode.getAddress(), remoteNode.getPort()), rq);
         try {
             // HOROS-20240407準拠: 進捗を管理するためにカスタムDimseRSPHandlerを使用
             final com.oculus.jj.threads.ThreadsManager tm = com.oculus.jj.threads.ThreadsManager
                     .defaultManager();
             final Thread currentThread = Thread.currentThread();
             final int[] finalStatus = { -1 };
+            final String[] errorComment = { null };
+            final int[] counts = { 0, 0, 0, 0 }; // completed, remaining, warning, failed
+            lastStoreError = null;
 
             DimseRSPHandler rspHandler = new DimseRSPHandler(association.nextMessageID()) {
                 @Override
                 public void onDimseRSP(Association as, Attributes cmd, Attributes data) {
                     super.onDimseRSP(as, cmd, data);
-                    int status = cmd.getInt(0x00080160, -1); // Status (C-MOVE)
+                    int status = cmd.getInt(0x00000900, -1); // Status (C-MOVE)
                     finalStatus[0] = status;
+                    String comment = cmd.getString(0x00000902); // ErrorComment
+                    if (comment != null && !comment.isEmpty()) {
+                        errorComment[0] = comment;
+                    }
 
                     // C-MOVEの重複操作数（完了、残数、失敗、警告）を取得
-                    int completed = cmd.getInt(0x00081351, 0); // NumberOfCompletedSuboperations
-                    int remaining = cmd.getInt(0x00081352, 0); // NumberOfRemainingSuboperations
-                    int warning = cmd.getInt(0x00081353, 0); // NumberOfWarningSuboperations
-                    int failed = cmd.getInt(0x00081354, 0); // NumberOfFailedSuboperations
+                    int completed = cmd.getInt(0x00001021, 0); // NumberOfCompletedSuboperations
+                    int remaining = cmd.getInt(0x00001020, 0); // NumberOfRemainingSuboperations
+                    int warning = cmd.getInt(0x00001023, 0); // NumberOfWarningSuboperations
+                    int failed = cmd.getInt(0x00001022, 0); // NumberOfFailedSuboperations
+                    counts[0] = completed;
+                    counts[1] = remaining;
+                    counts[2] = warning;
+                    counts[3] = failed;
 
                     int total = completed + remaining + warning + failed;
                     if (total > 0) {
@@ -251,16 +361,35 @@ public class DicomService {
 
             // C-MOVEの送信。宛先(Move Destination)は自分のAET
             association.cmove(UID.StudyRootQueryRetrieveInformationModelMove, Priority.NORMAL, keys, null,
-                    manager.getLocalAET(), rspHandler);
+                    localAet, rspHandler);
             association.waitForOutstandingRSP();
 
             // ステータスチェック
-            if (finalStatus[0] != 0 && !Status.isPending(finalStatus[0])) {
-                throw new IOException("C-MOVE retrieve failed with status: 0x" + Integer.toHexString(finalStatus[0]));
+            if ((finalStatus[0] != 0 && !Status.isPending(finalStatus[0])) || counts[3] > 0) {
+                StringBuilder msg = new StringBuilder("C-MOVE retrieve failed with status: 0x")
+                        .append(Integer.toHexString(finalStatus[0]));
+                if (errorComment[0] != null) {
+                    msg.append(" (").append(errorComment[0]).append(")");
+                }
+                msg.append(" [MoveDestination=").append(localAet)
+                   .append(", ListenerRunning=").append(listenerStarted)
+                   .append(", Port=").append(conn.getPort())
+                   .append(", ok=").append(counts[0])
+                   .append(", fail=").append(counts[3])
+                   .append(", warn=").append(counts[2]).append("]");
+                if (!listenerStarted && lastListenerError != null) {
+                    msg.append(" ListenerError=").append(lastListenerError);
+                }
+                if (lastStoreError != null) {
+                    msg.append(" StoreError=").append(lastStoreError);
+                }
+                throw new IOException(msg.toString());
             }
+            return new MoveResult(finalStatus[0], counts[0], counts[3], counts[2], lastStoreError);
         } finally {
             if (association.isReadyForDataTransfer()) {
                 association.release();
+                association.waitForSocketClose();
             }
         }
     }
@@ -293,13 +422,12 @@ public class DicomService {
             tsuid = UID.ExplicitVRLittleEndian;
         }
 
-        DicomNodeManager manager = DicomNodeManager.getInstance();
-        ae.setAETitle(manager.getLocalAET());
+        ensureLocalAET();
         AAssociateRQ rq = new AAssociateRQ();
         rq.setCalledAET(remoteNode.getAeTitle());
         rq.addPresentationContext(new PresentationContext(1, cuid, tsuid));
         Association association = ae.connect(
-                new Connection(null, remoteNode.getAddress(), remoteNode.getPort()), rq);
+                scuConn, new Connection(null, remoteNode.getAddress(), remoteNode.getPort()), rq);
         try {
             org.dcm4che3.net.DimseRSP rsp = association.cstore(cuid, iuid, Priority.NORMAL,
                     org.dcm4che3.net.DataWriterAdapter.forAttributes(dataset), tsuid);
@@ -321,21 +449,20 @@ public class DicomService {
      */
     public void getC(DicomNode remoteNode, Attributes keys)
             throws IOException, InterruptedException, IncompatibleConnectionException, GeneralSecurityException {
-        DicomNodeManager manager = DicomNodeManager.getInstance();
-        ae.setAETitle(manager.getLocalAET());
+        ensureLocalAET();
 
         AAssociateRQ rq = new AAssociateRQ();
         rq.setCalledAET(remoteNode.getAeTitle());
         rq.addPresentationContext(
                 new PresentationContext(1, UID.StudyRootQueryRetrieveInformationModelGet, UID.ImplicitVRLittleEndian));
 
-        Association association = ae.connect(new Connection(null, remoteNode.getAddress(), remoteNode.getPort()), rq);
+        Association association = ae.connect(scuConn, new Connection(null, remoteNode.getAddress(), remoteNode.getPort()), rq);
         try {
             DimseRSPHandler rspHandler = new DimseRSPHandler(association.nextMessageID()) {
                 @Override
                 public void onDimseRSP(Association as, Attributes cmd, Attributes data) {
                     super.onDimseRSP(as, cmd, data);
-                    int status = cmd.getInt(0x00080160, -1); // Status (C-GET)
+                    int status = cmd.getInt(0x00000900, -1); // Status (C-GET)
                     if (Status.isPending(status)) {
                         // 継続中
                     } else if (status == Status.Success) {
@@ -486,8 +613,7 @@ public class DicomService {
         int rows = grid[1];
         int slotsPerFilm = Math.max(1, cols * rows);
 
-        DicomNodeManager manager = DicomNodeManager.getInstance();
-        ae.setAETitle(manager.getLocalAET());
+        ensureLocalAET();
 
         String metaUID = UID.BasicGrayscalePrintManagementMeta;
         AAssociateRQ rq = new AAssociateRQ();
@@ -495,7 +621,7 @@ public class DicomService {
         rq.addPresentationContext(new PresentationContext(1, metaUID,
                 UID.ExplicitVRLittleEndian, UID.ImplicitVRLittleEndian));
 
-        Association association = ae.connect(new Connection(null, printer.getAddress(), printer.getPort()), rq);
+        Association association = ae.connect(scuConn, new Connection(null, printer.getAddress(), printer.getPort()), rq);
         try {
             String filmSessionIUID = org.dcm4che3.util.UIDUtils.createUID();
             DimseRSP sessionRsp = association.ncreate(metaUID, UID.BasicFilmSession, filmSessionIUID, filmSessionAttrs,
@@ -731,7 +857,7 @@ public class DicomService {
     public static Attributes createInstanceQueryKeys(String seriesInstanceUID) {
         Attributes keys = new Attributes();
         keys.setString(0x00080052, VR.CS, "IMAGE"); // QueryRetrieveLevel
-        keys.setString(0x00200011, VR.UI, seriesInstanceUID); // SeriesInstanceUID
+        keys.setString(0x0020000E, VR.UI, seriesInstanceUID); // SeriesInstanceUID
         return keys;
     }
 

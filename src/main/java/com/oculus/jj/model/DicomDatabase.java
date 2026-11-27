@@ -1165,25 +1165,26 @@ public class DicomDatabase {
      * HOROS-20240407準拠: Seriesが選択されたときに呼び出される
      */
     public void loadImagesForSeriesIfNeeded(DicomSeries series) {
-        if (series == null || (series.getImages() != null && !series.getImages().isEmpty())) {
+        if (series == null || sqliteConnection == null || (series.getImages() != null && !series.getImages().isEmpty())) {
             return; // 既に読み込み済み
         }
 
-        try {
-            // SeriesのDBIDを取得（StudyのSeriesから検索）
-            String sql = "SELECT id FROM Series WHERE seriesInstanceUID = ?";
-            try (PreparedStatement pstmt = sqliteConnection.prepareStatement(sql)) {
-                pstmt.setString(1, series.getSeriesInstanceUID());
-                try (ResultSet rs = pstmt.executeQuery()) {
-                    if (rs.next()) {
-                        int seriesDbId = rs.getInt("id");
-                        loadImagesForSeries(series, seriesDbId);
+        synchronized (sqliteConnection) {
+            try {
+                // SeriesのDBIDを取得（StudyのSeriesから検索）
+                String sql = "SELECT id FROM Series WHERE seriesInstanceUID = ?";
+                try (PreparedStatement pstmt = sqliteConnection.prepareStatement(sql)) {
+                    pstmt.setString(1, series.getSeriesInstanceUID());
+                    try (ResultSet rs = pstmt.executeQuery()) {
+                        if (rs.next()) {
+                            int seriesDbId = rs.getInt("id");
+                            loadImagesForSeries(series, seriesDbId);
+                        }
                     }
                 }
+            } catch (Exception e) {
+                logger.warn("Failed to lazy-load images for series {}", series.getSeriesInstanceUID(), e);
             }
-        } catch (Exception e) {
-
-            // series.getSeriesInstanceUID(), e);
         }
     }
 
@@ -1215,8 +1216,7 @@ public class DicomDatabase {
         } else {
             // 新規挿入
             String sql = "INSERT INTO ROI (sopInstanceUID, frame, type, points, name, color, thickness, pixelSpacingX, pixelSpacingY, textBoxOffsetX, textBoxOffsetY) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-            try (PreparedStatement pstmt = sqliteConnection.prepareStatement(sql,
-                    java.sql.Statement.RETURN_GENERATED_KEYS)) {
+            try (PreparedStatement pstmt = sqliteConnection.prepareStatement(sql)) {
                 pstmt.setString(1, sopInstanceUID);
                 pstmt.setInt(2, frame);
                 pstmt.setString(3, roi.getType().name());
@@ -1230,14 +1230,15 @@ public class DicomDatabase {
                 pstmt.setDouble(11, (double) roi.getTextBoxOffsetY());
                 pstmt.executeUpdate();
 
-                // 生成されたIDを取得してセット
-                try (ResultSet generatedKeys = pstmt.getGeneratedKeys()) {
+                // 生成されたIDを取得してセット（SQLite JDBCではgetGeneratedKeys()が未実装のためlast_insert_rowidを使用）
+                try (Statement idStmt = sqliteConnection.createStatement();
+                     ResultSet generatedKeys = idStmt.executeQuery("SELECT last_insert_rowid()")) {
                     if (generatedKeys.next()) {
                         roi.setId(generatedKeys.getInt(1));
                     }
                 }
             } catch (SQLException e) {
-
+                logger.warn("Failed to insert ROI into SQLite", e);
             }
         }
     }
@@ -1446,33 +1447,65 @@ public class DicomDatabase {
         }
     }
 
+    private volatile String lastSaveError = "";
+    private volatile String lastExtractError = "";
+    private final java.util.concurrent.atomic.AtomicInteger sessionFilesSeen = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger sessionFilesExtracted = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger sessionImagesAdded = new java.util.concurrent.atomic.AtomicInteger();
+
+    public void resetImportSessionStats() {
+        sessionFilesSeen.set(0);
+        sessionFilesExtracted.set(0);
+        sessionImagesAdded.set(0);
+        lastExtractError = "";
+        lastSaveError = "";
+    }
+
+    public String getImportSessionStats(String studyUID) {
+        DicomStudy st = studyUID != null ? getStudyByUID(studyUID) : null;
+        int seriesCnt = (st != null && st.getSeries() != null) ? st.getSeries().size() : -1;
+        return String.format("seen=%d, ext=%d, added=%d, series=%d%s%s",
+                sessionFilesSeen.get(), sessionFilesExtracted.get(), sessionImagesAdded.get(), seriesCnt,
+                (lastExtractError != null && !lastExtractError.isEmpty()) ? ", extErr=" + lastExtractError : "",
+                (lastSaveError != null && !lastSaveError.isEmpty()) ? ", saveErr=" + lastSaveError : "");
+    }
+
     /**
      * 指定されたStudyリストをデータベースに保存
      */
     public boolean save(java.util.Collection<DicomStudy> studiesToSave) {
+        return save(studiesToSave, true);
+    }
+
+    private boolean save(java.util.Collection<DicomStudy> studiesToSave, boolean includeAlbums) {
         if (sqliteConnection == null) {
-            // System.out.println(">>> SQLite connection is null, cannot save data");
+            lastSaveError = "sqliteConnection is null";
             return false;
         }
 
-        if (studiesToSave != null && !studiesToSave.isEmpty()) {
-            try {
-                sqliteConnection.setAutoCommit(false);
-                for (DicomStudy study : studiesToSave) {
-                    saveStudy(study);
-                }
-                sqliteConnection.commit();
-                sqliteConnection.setAutoCommit(true);
-            } catch (SQLException e) {
+        synchronized (sqliteConnection) {
+            lastSaveError = "";
+            if (studiesToSave != null && !studiesToSave.isEmpty()) {
                 try {
-                    sqliteConnection.rollback();
+                    sqliteConnection.setAutoCommit(false);
+                    for (DicomStudy study : studiesToSave) {
+                        saveStudy(study);
+                    }
+                    sqliteConnection.commit();
                     sqliteConnection.setAutoCommit(true);
-                } catch (SQLException ignored) {
+                } catch (SQLException e) {
+                    lastSaveError = "saveStudy: " + e.getMessage();
+                    logger.error("Failed to save studies to SQLite: {}", e.getMessage(), e);
+                    try {
+                        sqliteConnection.rollback();
+                        sqliteConnection.setAutoCommit(true);
+                    } catch (SQLException ignored) {
+                    }
+                    return false;
                 }
-                return false;
             }
+            return includeAlbums ? saveAlbumsToDatabase() : true;
         }
-        return saveAlbumsToDatabase();
     }
 
     private boolean saveAlbumsToDatabase() {
@@ -1496,14 +1529,14 @@ public class DicomDatabase {
                     boolean smart = Boolean.TRUE.equals(album.isSmartAlbum());
                     if (albumId == null) {
                         try (PreparedStatement insert = sqliteConnection.prepareStatement(
-                                "INSERT INTO Album (name, smartAlbum, predicate, dateAdded) VALUES (?, ?, ?, ?)",
-                                Statement.RETURN_GENERATED_KEYS)) {
+                                "INSERT INTO Album (name, smartAlbum, predicate, dateAdded) VALUES (?, ?, ?, ?)")) {
                             insert.setString(1, album.getName());
                             insert.setInt(2, smart ? 1 : 0);
                             insert.setString(3, smart ? album.getPredicateString() : null);
                             insert.setString(4, LocalDateTime.now().toString());
                             insert.executeUpdate();
-                            try (ResultSet keys = insert.getGeneratedKeys()) {
+                            try (Statement idStmt = sqliteConnection.createStatement();
+                                 ResultSet keys = idStmt.executeQuery("SELECT last_insert_rowid()")) {
                                 if (keys.next()) albumId = keys.getInt(1);
                             }
                         }
@@ -1568,6 +1601,8 @@ public class DicomDatabase {
             sqliteConnection.setAutoCommit(true);
             return true;
         } catch (SQLException e) {
+            lastSaveError = "saveAlbums: " + e.getMessage();
+            logger.error("Failed to save albums to SQLite: {}", e.getMessage(), e);
             try {
                 sqliteConnection.rollback();
                 sqliteConnection.setAutoCommit(true);
@@ -2751,6 +2786,7 @@ public class DicomDatabase {
             errorsDir.mkdirs();
         }
 
+        sessionFilesSeen.addAndGet(expandedPaths.size());
         // HOROS-20240407準拠: DICOMファイルをスキャンしてdicomFilesArrayを構築（1537-1641行目）
         List<Map<String, Object>> dicomFilesArray = new java.util.ArrayList<>();
         long startTime = System.currentTimeMillis();
@@ -2785,6 +2821,7 @@ public class DicomDatabase {
 
                     if (curDict != null) {
                         dicomFilesArray.add(curDict);
+                        sessionFilesExtracted.incrementAndGet();
                     } else {
                         // HOROS-20240407準拠: 読み取り不能なファイルの処理（1593-1609行目）
                         String absolutePath = file.getAbsolutePath();
@@ -2794,7 +2831,7 @@ public class DicomDatabase {
                     }
                 }
             } catch (Exception e) {
-
+                logger.warn("Failed to extract DICOM elements from {}", path, e);
             }
 
             // HOROS-20240407準拠: キャンセルチェック（1624-1640行目）
@@ -2959,23 +2996,8 @@ public class DicomDatabase {
                         if (tstudy.getPatientUID() == null) {
                             tstudy.setPatientUID(patientUID);
                         }
-
-                        // HOROS-20240407準拠: patientUIDを比較（1943行目）
-                        if (patientUID != null && patientUID.equals(tstudy.getPatientUID())) {
-                            study = tstudy;
-                        } else {
-                            // HOROS-20240407準拠: 複数のStudyを検索（1947-1958行目）
-                            for (int j = 0; j < studiesArrayStudyInstanceUID.size(); j++) {
-                                String uid = studiesArrayStudyInstanceUID.get(j);
-                                if (uid != null && uid.equals(studyID)) {
-                                    DicomStudy s = studiesArray.get(j);
-                                    if (patientUID != null && patientUID.equals(s.getPatientUID())) {
-                                        study = s;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+                        // studyInstanceUIDはDB上でUNIQUEのため、UID一致時は同一Studyとして統合する
+                        study = tstudy;
                     }
 
                     // HOROS-20240407準拠: 新しいStudyを作成（1971-1992行目）
@@ -3160,6 +3182,7 @@ public class DicomDatabase {
                         series.setDateAdded(today);
                         newObject = true;
                     } else {
+                        loadImagesForSeriesIfNeeded(series);
                         newObject = false;
                     }
 
@@ -3376,6 +3399,7 @@ public class DicomDatabase {
                     if (!currentImageSet.contains(image)) {
                         currentImageSet.add(image);
                         series.addImagesObject(image);
+                        sessionImagesAdded.incrementAndGet();
                     }
 
                     // HOROS-20240407準拠: ファイルパスマッピングに追加
@@ -3401,12 +3425,16 @@ public class DicomDatabase {
                 updateStudyNumberOfImages(study);
 
             } catch (Exception e) {
-
+                lastSaveError = "addDict: " + e.getMessage();
+                logger.warn("Failed to extract DICOM elements", e);
             }
         }
 
-        // HOROS-20240407準拠: データベースに保存
-        save(touchedStudies);
+        // HOROS-20240407準拠: データベースに保存（ファイル追加時はAlbum再保存は不要）
+        boolean saved = save(touchedStudies, false);
+        lastImportDiagnostic = String.format("extracted=%d/%d, saved=%s%s",
+                dicomFilesArray.size(), dicomFilesArray.size(), saved,
+                (!saved && lastSaveError != null && !lastSaveError.isEmpty()) ? " (" + lastSaveError + ")" : "");
 
         // HOROS-20240407準拠: データベース変更を通知
         notifyDatabaseChanged();
@@ -3487,21 +3515,19 @@ public class DicomDatabase {
      */
     private Attributes readDicomAttributes(java.io.File file) {
         try (DicomInputStream dis = new DicomInputStream(file)) {
-            // HOROS-20240407準拠: プリアンブル（128バイト）がある場合は読み飛ばす
-            // readFileMetaInformation()を呼び出すことで、プリアンブルがある場合はそれを読み飛ばし、
-            // ない場合でもデータセットの先頭から読み込めるように試行する
+            dis.setIncludeBulkData(DicomInputStream.IncludeBulkData.NO);
             try {
                 dis.readFileMetaInformation();
             } catch (Exception e) {
-                // ファイルメタ情報がない場合（プリアンブルがないDICOMファイル）は無視して進む
-                // DicomInputStreamを再度オープンして先頭から読み込む
                 try (DicomInputStream dis2 = new DicomInputStream(file)) {
+                    dis2.setIncludeBulkData(DicomInputStream.IncludeBulkData.NO);
                     return dis2.readDataset();
                 }
             }
             return dis.readDataset();
         } catch (Exception e) {
-
+            lastExtractError = file.getName() + ": " + e.getMessage();
+            logger.warn("Failed to read DICOM attributes from {}: {}", file.getName(), e.getMessage());
             return null;
         }
     }
@@ -3517,7 +3543,7 @@ public class DicomDatabase {
     private String extractSeriesInstanceUID(java.io.File file) {
         Attributes attrs = readDicomAttributes(file);
         if (attrs != null) {
-            return attrs.getString(0x00200011); // SeriesInstanceUID
+            return attrs.getString(0x0020000E); // SeriesInstanceUID
         }
         return null;
     }
@@ -3550,7 +3576,7 @@ public class DicomDatabase {
         // HOROS-20240407準拠: Transfer Syntax UIDを確認してMPEG2を識別
         // DicomFileDCMTKCategory.mm 326行目、DicomDatabase+Scan.mm 236行目
         String fileType = "DICOM";
-        String transferSyntaxUID = attrs.getString(0x00080010); // TransferSyntaxUID
+        String transferSyntaxUID = attrs.getString(0x00020010); // TransferSyntaxUID
         if (transferSyntaxUID != null && transferSyntaxUID.equals("1.2.840.10008.1.2.4.100")) {
             // HOROS-20240407準拠: MPEG2 Main Profile at Main Level
             fileType = "DICOMMPEG2";
@@ -3618,10 +3644,7 @@ public class DicomDatabase {
         dict.put("studyDescription", studyDescription);
 
         // HOROS-20240407準拠: studyDate (1710行目)
-        Date studyDate = attrs.getDate(0x00080021); // StudyDateAndTime
-        if (studyDate == null) {
-            studyDate = attrs.getDate(0x00080020); // StudyDate
-        }
+        Date studyDate = attrs.getDate(0x00080020); // StudyDate
         if (studyDate != null) {
             dict.put("studyDate", studyDate);
         }
@@ -3639,7 +3662,7 @@ public class DicomDatabase {
         }
 
         // HOROS-20240407準拠: performingPhysiciansName (1706行目)
-        String performingPhysician = attrs.getString(0x00081052); // PerformingPhysicianName
+        String performingPhysician = attrs.getString(0x00081050); // PerformingPhysicianName
         if (performingPhysician != null) {
             dict.put("performingPhysiciansName", performingPhysician);
         }
@@ -3657,7 +3680,7 @@ public class DicomDatabase {
         }
 
         // HOROS-20240407準拠: seriesID (1714行目) = SeriesInstanceUID
-        String seriesInstanceUID = attrs.getString(0x00200011); // SeriesInstanceUID
+        String seriesInstanceUID = attrs.getString(0x0020000E); // SeriesInstanceUID
         if (seriesInstanceUID != null) {
             dict.put("seriesID", seriesInstanceUID);
             dict.put("seriesDICOMUID", seriesInstanceUID);
@@ -3681,7 +3704,7 @@ public class DicomDatabase {
         dict.put("seriesDescription", seriesDescription);
 
         // HOROS-20240407準拠: seriesNumber (1716行目)
-        int seriesNumber = attrs.getInt(0x00200013, 0); // SeriesNumber
+        int seriesNumber = attrs.getInt(0x00200011, 0); // SeriesNumber
         dict.put("seriesNumber", seriesNumber);
 
         // HOROS-20240407準拠: modality (1696行目)
@@ -3711,15 +3734,15 @@ public class DicomDatabase {
         dict.put("imageID", instanceNumber);
 
         // HOROS-20240407準拠: sliceLocation (1724行目)
-        double sliceLocation = attrs.getDouble(0x00201003, 0.0); // SliceLocation
+        double sliceLocation = attrs.getDouble(0x00201041, 0.0); // SliceLocation
         dict.put("sliceLocation", sliceLocation);
 
         // HOROS-20240407準拠: height (1726行目)
-        int height = attrs.getInt(0x00280011, 0); // Rows
+        int height = attrs.getInt(0x00280010, 0); // Rows
         dict.put("height", height);
 
         // HOROS-20240407準拠: width (1727行目)
-        int width = attrs.getInt(0x00280010, 0); // Columns
+        int width = attrs.getInt(0x00280011, 0); // Columns
         dict.put("width", width);
 
         // HOROS-20240407準拠: numberOfSeries (1728行目)
@@ -3829,16 +3852,13 @@ public class DicomDatabase {
         }
         meta.studyDescription = studyDescription;
         // HOROS-20240407準拠: StudyDateとStudyTimeを組み合わせる
-        meta.studyDate = attrs.getDate(0x00080021); // StudyDateAndTime
-        if (meta.studyDate == null) {
-            meta.studyDate = attrs.getDate(0x00080020); // StudyDate
-        }
+        meta.studyDate = attrs.getDate(0x00080020); // StudyDate
         meta.accessionNumber = attrs.getString(0x00080050); // AccessionNumber
         meta.referringPhysician = attrs.getString(0x00080090); // ReferringPhysicianName
         meta.institutionName = attrs.getString(0x00080080); // InstitutionName
 
         // Series level
-        meta.seriesInstanceUID = attrs.getString(0x00200011); // SeriesInstanceUID
+        meta.seriesInstanceUID = attrs.getString(0x0020000E); // SeriesInstanceUID
         // HOROS-20240407準拠: DicomFileDCMTKCategory.mm 594-604行目
         // Series Description
         // if (dataset->findAndGetString(DCM_SeriesDescription, string, OFFalse).good()
@@ -3893,10 +3913,10 @@ public class DicomDatabase {
             seriesDescription = "unnamed";
         }
         meta.seriesDescription = seriesDescription;
-        meta.seriesNumber = attrs.getInt(0x00200013, 0); // SeriesNumber
+        meta.seriesNumber = attrs.getInt(0x00200011, 0); // SeriesNumber
         meta.modality = attrs.getString(0x00080060); // Modality
         // HOROS-20240407準拠: SeriesDateとSeriesTimeを組み合わせる
-        meta.seriesDate = attrs.getDate(0x00080021); // SeriesDateAndTime
+        meta.seriesDate = attrs.getDate(0x00080021); // SeriesDate
         if (meta.seriesDate == null) {
             meta.seriesDate = attrs.getDate(0x00080020); // StudyDate
         }
@@ -3904,7 +3924,7 @@ public class DicomDatabase {
         // Image level
         meta.sopInstanceUID = attrs.getString(0x00080018); // SOPInstanceUID
         meta.instanceNumber = attrs.getInt(0x00200013, 0); // InstanceNumber
-        meta.sliceLocation = attrs.getDouble(0x00201003, 0.0); // SliceLocation
+        meta.sliceLocation = attrs.getDouble(0x00201041, 0.0); // SliceLocation
         meta.numberOfFrames = attrs.getInt(0x00280008, 1); // NumberOfFrames
 
         // Window level/width
@@ -4065,10 +4085,25 @@ public class DicomDatabase {
         return importFilesFromIncomingDir(showGUI, 0);
     }
 
+    private volatile String lastImportDiagnostic = "";
+
+    public String getLastImportDiagnostic() {
+        return lastImportDiagnostic;
+    }
+
     /**
      * 受信ディレクトリからファイルをインポート（リスナー圧縮設定付き）
      */
     public int importFilesFromIncomingDir(Boolean showGUI, int listenerCompressionSettings) {
+        importFilesFromIncomingDirLock.lock();
+        try {
+            return importFilesFromIncomingDirLocked(showGUI, listenerCompressionSettings);
+        } finally {
+            importFilesFromIncomingDirLock.unlock();
+        }
+    }
+
+    private int importFilesFromIncomingDirLocked(Boolean showGUI, int listenerCompressionSettings) {
         String incomingPath = incomingDirPath();
         File incomingDir = new File(incomingPath);
         if (!incomingDir.exists() || !incomingDir.isDirectory()) {
@@ -4088,7 +4123,7 @@ public class DicomDatabase {
         }
 
         for (File f : files) {
-            if (f.isFile() && !f.getName().startsWith(".")) {
+            if (f.isFile() && !f.getName().startsWith(".") && !f.getName().contains(".part-")) {
                 // HOROS-20240407準拠: インポートファイルをデータベースフォルダに移動
 
                 String originalName = f.getName();
@@ -4100,17 +4135,8 @@ public class DicomDatabase {
                 if (originalLower.endsWith(".dcm") || originalLower.endsWith(".ima")) {
                     destName = originalName;
                 } else {
-                    int lastDot = originalName.lastIndexOf('.');
-                    if (lastDot < 0) {
-                        destName = originalName + ".dcm";
-                    } else {
-                        String ext = originalName.substring(lastDot).toLowerCase();
-                        if (!ext.equals(".dcm") && !ext.equals(".ima")) {
-                            destName = originalName.substring(0, lastDot) + ".dcm";
-                        } else {
-                            destName = originalName;
-                        }
-                    }
+                    // DICOM UIDの末尾 (.1, .2 等) を削ると同一シリーズ内の別画像が衝突するため、そのまま .dcm を付与する
+                    destName = originalName + ".dcm";
                 }
 
                 File destFile = new File(dataDir, destName);

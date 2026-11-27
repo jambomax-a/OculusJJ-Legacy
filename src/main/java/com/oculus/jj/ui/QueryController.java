@@ -74,6 +74,7 @@ public class QueryController extends JFrame {
     private DefaultTableModel tableModel;
     private JButton queryButton, queryPatientButton, retrieveButton, verifyButton, settingsButton;
     private JComboBox<String> retrieveToCombo;
+    private JLabel retrieveStatusLabel;
         private javax.swing.Timer autoQueryTimer;
         private boolean automaticQueryInProgress;
         private final java.util.Set<String> autoRetrieveInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -222,7 +223,7 @@ public class QueryController extends JFrame {
                         row.add(attr.getString(0x00100030, ""));
                         row.add(attr.getString(0x00081030, ""));
                         row.add(attr.getString(0x00080061, ""));
-                        row.add(attr.getString(0x00201206, "0"));
+                        row.add(attr.getString(0x00201208, "0"));
                         row.add(attr.getString(0x00080020, ""));
                         row.add(attr.getString(0x00080030, ""));
                         row.add(source.getAeTitle());
@@ -232,7 +233,7 @@ public class QueryController extends JFrame {
                         tableModel.addRow(row);
 
                         if (smartResult.autoRetrieve() && local != null) {
-                            int remoteCount = attr.getInt(0x00201206, 0);
+                            int remoteCount = attr.getInt(0x00201208, 0);
                             DicomStudy localStudy = local.getStudyByUID(uid);
                             int localCount = localStudy == null || localStudy.getNumberOfImages() == null
                                     ? 0 : localStudy.getNumberOfImages();
@@ -279,7 +280,7 @@ public class QueryController extends JFrame {
         keys.setString(0x00100030, org.dcm4che3.data.VR.DA, "");
         keys.setString(0x00081030, org.dcm4che3.data.VR.LO, "");
         if (!keys.contains(0x00080061)) keys.setString(0x00080061, org.dcm4che3.data.VR.CS, "");
-        keys.setString(0x00201206, org.dcm4che3.data.VR.IS, "");
+        keys.setString(0x00201208, org.dcm4che3.data.VR.IS, "");
         keys.setString(0x00080020, org.dcm4che3.data.VR.DA, keys.getString(0x00080020, ""));
         keys.setString(0x00080030, org.dcm4che3.data.VR.TM, "");
         keys.setString(0x00080050, org.dcm4che3.data.VR.SH, "");
@@ -674,6 +675,8 @@ public class QueryController extends JFrame {
         statusBar.setBorder(BorderFactory.createEmptyBorder(2, 5, 2, 5));
         JLabel keepOnTop = new JLabel(LanguageManager.get("query.keepontop", "Keep this window on top"));
         statusBar.add(keepOnTop, BorderLayout.WEST);
+        retrieveStatusLabel = new JLabel(" ", SwingConstants.CENTER);
+        statusBar.add(retrieveStatusLabel, BorderLayout.CENTER);
         statusBar.add(new JLabel("127.0.0.1"), BorderLayout.EAST);
         add(statusBar, BorderLayout.SOUTH);
 
@@ -783,7 +786,7 @@ public class QueryController extends JFrame {
         if (!keys.contains(0x00081030)) keys.setString(0x00081030, org.dcm4che3.data.VR.LO, ""); // StudyDescription
         if (!keys.contains(0x00080061)) keys.setString(0x00080061, org.dcm4che3.data.VR.CS, ""); // ModalitiesInStudy
         if (!keys.contains(0x00080050)) keys.setString(0x00080050, org.dcm4che3.data.VR.SH, ""); // AccessionNumber
-        if (!keys.contains(0x00201206)) keys.setString(0x00201206, org.dcm4che3.data.VR.IS, ""); // NumberOfStudyRelatedInstances
+        if (!keys.contains(0x00201208)) keys.setString(0x00201208, org.dcm4che3.data.VR.IS, ""); // NumberOfStudyRelatedInstances
         if (!keys.contains(0x0020000D)) keys.setString(0x0020000D, org.dcm4che3.data.VR.UI, ""); // StudyInstanceUID
 
         queryButton.setEnabled(false);
@@ -807,7 +810,7 @@ public class QueryController extends JFrame {
                         row.add(attr.getString(0x00100030, "")); // PatientBirthDate
                         row.add(attr.getString(0x00081030, "")); // StudyDescription
                         row.add(attr.getString(0x00080061, "")); // ModalitiesInStudy
-                        row.add(attr.getString(0x00201206, "0")); // NumberOfStudyRelatedInstances
+                        row.add(attr.getString(0x00201208, "0")); // NumberOfStudyRelatedInstances
                         row.add(attr.getString(0x00080020, "")); // StudyDate
                         row.add(attr.getString(0x00080030, "")); // StudyTime
                         row.add(node.getAeTitle());
@@ -885,7 +888,7 @@ public class QueryController extends JFrame {
         for (Attributes result : results) {
             String uid = result.getString(0x0020000D, "").trim();
             if (uid.isEmpty()) continue;
-            int remoteCount = result.getInt(0x00201206, 0);
+            int remoteCount = result.getInt(0x00201208, 0);
             DicomStudy local = localDatabase.getStudyByUID(uid);
             if (local == null) continue;
             int localCount = local.getNumberOfImages() == null ? 0 : local.getNumberOfImages();
@@ -929,56 +932,106 @@ public class QueryController extends JFrame {
 
         retrieveButton.setEnabled(false);
 
-        // 各行を個別のSwingWorkerで実行
+        final List<String[]> targets = new ArrayList<>();
         for (int viewRow : selectedRows) {
             int modelRow = resultsTable.convertRowIndexToModel(viewRow);
             String rawStudyInstanceUID = (String) tableModel.getValueAt(modelRow, 10);
-            final String studyInstanceUID = rawStudyInstanceUID != null ? rawStudyInstanceUID.trim() : "";
-            // HOROS-20240407準拠: レンダラーでのステータス判定に使用するため、正確なPatientNameを取得
-            final String patientName = (String) tableModel.getValueAt(modelRow, 0);
+            String studyInstanceUID = rawStudyInstanceUID != null ? rawStudyInstanceUID.trim() : "";
+            String patientName = (String) tableModel.getValueAt(modelRow, 0);
+            String remoteCountStr = (String) tableModel.getValueAt(modelRow, 5);
+            if (!studyInstanceUID.isEmpty()) {
+                targets.add(new String[] { studyInstanceUID, patientName, remoteCountStr != null ? remoteCountStr : "0" });
+            }
+        }
+        if (targets.isEmpty()) {
+            retrieveButton.setEnabled(true);
+            return;
+        }
 
-            SwingWorker<Void, Void> worker = new SwingWorker<Void, Void>() {
+        // HOROS準拠: 各行を個別のSwingWorkerで並列実行し、Activityパネルに同時表示する
+        DicomDatabase initDb = resolveLocalDatabase();
+        if (initDb != null) {
+            initDb.resetImportSessionStats();
+        }
+        DicomService.getInstance().resetScpStats();
+        if (retrieveStatusLabel != null) {
+            retrieveStatusLabel.setText("Retrieving " + targets.size() + " study(s)...");
+        }
+        final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(targets.size());
+        for (String[] target : targets) {
+            final String studyInstanceUID = target[0];
+            final String patientName = target[1];
+            int parsedRemote = 0;
+            try { parsedRemote = Integer.parseInt(target[2].trim()); } catch (Exception ignored) {}
+            final int remoteCount = parsedRemote;
+
+            SwingWorker<DicomService.MoveResult, Void> worker = new SwingWorker<DicomService.MoveResult, Void>() {
                 @Override
-                protected Void doInBackground() throws Exception {
-                    // HOROS-20240407準拠: Activityパネルに表示するためにスレッドを登録
+                protected DicomService.MoveResult doInBackground() throws Exception {
                     Thread currentThread = Thread.currentThread();
-                    com.oculus.jj.threads.ThreadsManager tm = com.oculus.jj.threads.ThreadsManager
-                            .defaultManager();
-                    // 特定のパターン("Retrieving [PatientName] ([StudyUID])...")でステータスを設定
-                    // 同名患者を区別するためUIDを含める
+                    com.oculus.jj.threads.ThreadsManager tm = com.oculus.jj.threads.ThreadsManager.defaultManager();
                     tm.setThreadStatus(currentThread, "Retrieving " + patientName + " (" + studyInstanceUID + ")...");
-                    tm.setThreadProgress(currentThread, -1.0); // Indeterminate
+                    tm.setThreadProgress(currentThread, -1.0);
                     tm.addThreadAndStart(currentThread);
-
-                    // UIの強制再描画（レンダラーのisRetrieving判定を即座に反映させるため）
                     SwingUtilities.invokeLater(() -> resultsTable.repaint());
 
                     try {
-                        DicomService.getInstance().move(node, studyInstanceUID);
+                        DicomService.MoveResult res = DicomService.getInstance().moveWithResult(node, studyInstanceUID);
+                        // INCOMINGからの取り込み完了まで待機して実行（HOROS準拠のロック）
+                        DicomDatabase db = resolveLocalDatabase();
+                        if (db != null) {
+                            db.importFilesFromIncomingDir(false, 0);
+                        }
+                        return res;
                     } finally {
                         tm.removeThread(currentThread);
                     }
-                    return null;
                 }
 
                 @Override
                 protected void done() {
                     try {
-                        get();
+                        DicomService.MoveResult res = get();
+                        DicomDatabase db = resolveLocalDatabase();
+                        DicomStudy local = db != null ? db.getStudyByUID(studyInstanceUID) : null;
+                        int localCount = (local != null && local.getNumberOfImages() != null) ? local.getNumberOfImages() : 0;
+                        String summary = String.format("Done: %s (PACS ok=%d, fail=%d, Local=%d/%d)",
+                                patientName, res.completed, res.failed, localCount, remoteCount);
+                        if (retrieveStatusLabel != null) {
+                            retrieveStatusLabel.setText(summary);
+                        }
+                        if (remoteCount > 0 && localCount < remoteCount) {
+                            String dbDiag = db != null ? db.getLastImportDiagnostic() : "";
+                            String sessionStats = db != null ? db.getImportSessionStats(studyInstanceUID) : "";
+                            String scpStats = DicomService.getInstance().getScpStats();
+                            String detail = String.format(
+                                    "%s: Retrieve完了しましたが件数が一致しません (Local=%d / Remote=%d, PACS応答: ok=%d, fail=%d, warn=%d%s%s%s, SCP={%s})",
+                                    patientName, localCount, remoteCount,
+                                    res.completed, res.failed, res.warning,
+                                    res.storeError != null ? ", StoreError=" + res.storeError : "",
+                                    (dbDiag != null && !dbDiag.isEmpty()) ? ", DB=" + dbDiag : "",
+                                    (sessionStats != null && !sessionStats.isEmpty()) ? ", Session={" + sessionStats + "}" : "",
+                                    scpStats);
+                            System.err.println(detail);
+                            showWrappedErrorDialog(detail);
+                        }
                     } catch (Exception e) {
                         e.printStackTrace();
-                        JOptionPane.showMessageDialog(QueryController.this,
-                                LanguageManager.get("query.retrieve_failed", "Retrieve failed for ") + patientName + ": " + e.getMessage());
+                        if (retrieveStatusLabel != null) {
+                            retrieveStatusLabel.setText("Failed: " + patientName + " - " + e.getMessage());
+                        }
+                        showWrappedErrorDialog(
+                                LanguageManager.get("query.retrieve_failed", "Retrieve failed for ") + patientName + ":\n" + e.getMessage());
                     } finally {
-                        // 全てのworkerが完了したかチェックしてボタンを有効化するのは複雑なため、
-                        // 最後の行の処理が完了したタイミングか、簡易的に個別に有効化検討。
-                        // ここでは複数選択を考慮し、最後にボタンを有効化する。
+                        if (remaining.decrementAndGet() == 0) {
+                            retrieveButton.setEnabled(true);
+                        }
+                        resultsTable.repaint();
                     }
                 }
             };
             worker.execute();
         }
-        retrieveButton.setEnabled(true);
     }
 
     private void performVerify() {
@@ -1060,7 +1113,8 @@ public class QueryController extends JFrame {
                 // 2. ローカルの画像数を取得
                 int localCount = 0;
                 if (studyUID != null && !studyUID.isEmpty()) {
-                    DicomStudy local = DicomDatabase.defaultDatabase().getStudyByUID(studyUID);
+                    DicomDatabase db = resolveLocalDatabase();
+                    DicomStudy local = db != null ? db.getStudyByUID(studyUID) : null;
                     if (local != null) {
                         if (local.getNumberOfImages() != null && local.getNumberOfImages() > 0) {
                             localCount = local.getNumberOfImages();
@@ -1170,6 +1224,27 @@ public class QueryController extends JFrame {
         public int getIconHeight() {
             return 18;
         }
+    }
+
+    private static DicomDatabase resolveLocalDatabase() {
+        DicomDatabase db = DicomDatabase.activeLocalDatabase();
+        return db != null ? db : DicomDatabase.defaultDatabase();
+    }
+
+    private void showWrappedErrorDialog(String message) {
+        JTextArea area = new JTextArea(message);
+        area.setEditable(false);
+        area.setLineWrap(true);
+        area.setWrapStyleWord(true);
+        area.setOpaque(false);
+        area.setColumns(50);
+        int lines = Math.min(12, Math.max(3, message.length() / 50 + 2));
+        area.setRows(lines);
+        JScrollPane scroll = new JScrollPane(area);
+        scroll.setBorder(BorderFactory.createEmptyBorder());
+        scroll.setPreferredSize(new Dimension(560, Math.min(240, lines * 20 + 16)));
+        JOptionPane.showMessageDialog(this, scroll,
+                LanguageManager.get("query.title", "DICOM Query/Retrieve"), JOptionPane.ERROR_MESSAGE);
     }
 
     /** ダイアログとして表示 */
