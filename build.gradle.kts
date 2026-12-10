@@ -101,3 +101,31 @@ tasks.withType<JavaCompile>().configureEach {
 tasks.withType<Javadoc>().configureEach {
     options.encoding = "UTF-8"
 }
+
+// ============================================================
+// Linux 自己完結配布物（JRE バンドル、Java インストール不要）
+// ============================================================
+tasks.register<Copy>("distLinuxCopyJARs") {
+    dependsOn("jar")
+    from(tasks.jar, configurations.runtimeClasspath)
+    destinationDir = file("build/linux-dist/OculusJJ/lib")
+}
+
+tasks.register<Exec>("distLinux") {
+    dependsOn("distLinuxCopyJARs")
+    executable = "./scripts/build-linux-dist.sh"
+    args = listOf("build/linux-dist")
+}
+
+tasks.register<Tar>("distLinuxTar") {
+    dependsOn("distLinux")
+    archiveBaseName = "OculusJJ-1.0.0-linux-x64"
+    archiveVersion = ""
+    compression = Compression.GZIP
+    from("build/linux-dist")
+    destinationDirectory.set(file("build/distributions"))
+    // jlink 済みなので不要な除外は最小限に
+    exclude("**/docs")
+    exclude("**/man")
+    exclude("**/include")
+}

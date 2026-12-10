@@ -2397,8 +2397,7 @@ public class PreferencesController extends JFrame {
         };
         java.util.List<DicomNode> nodesList = DicomNodeManager.getInstance().getNodes();
         for (DicomNode node : nodesList) {
-            model.addRow(new Object[] { true, node.getAddress(), node.getAeTitle(), String.valueOf(node.getPort()),
-                    false, "C-MOVE", true, "No", node.getName(), "Explicit Little Endian" });
+            model.addRow(toNodeTableRow(node));
         }
         JTable table = new JTable(model);
         table.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
@@ -2420,21 +2419,43 @@ public class PreferencesController extends JFrame {
         JButton addBtn = new JButton(LanguageManager.get("prefs.loc.add_node", "Add new node"));
         addBtn.addActionListener(e -> {
             DicomNode node = new DicomNode();
-            showNodeEditor(node, () -> {
-                model.addRow(new Object[] { true, node.getAddress(), node.getAeTitle(), String.valueOf(node.getPort()),
-                        false, "C-MOVE", true, "No", node.getName(), "Explicit Little Endian" });
-            });
+            showNodeEditor(node, () -> model.addRow(toNodeTableRow(node)));
+        });
+        JButton editBtn = new JButton(LanguageManager.get("prefs.loc.edit_node", "Edit"));
+        Runnable editSelectedNode = () -> {
+            int viewRow = table.getSelectedRow();
+            if (viewRow < 0)
+                return;
+            int row = table.convertRowIndexToModel(viewRow);
+            java.util.List<DicomNode> current = DicomNodeManager.getInstance().getNodes();
+            if (row >= 0 && row < current.size()) {
+                DicomNode target = current.get(row);
+                showNodeEditor(target, () -> {
+                    Object[] updated = toNodeTableRow(target);
+                    for (int c = 0; c < updated.length; c++) {
+                        model.setValueAt(updated[c], row, c);
+                    }
+                });
+            }
+        };
+        editBtn.addActionListener(e -> editSelectedNode.run());
+        table.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mouseClicked(java.awt.event.MouseEvent e) {
+                if (e.getClickCount() == 2) {
+                    editSelectedNode.run();
+                }
+            }
         });
         JButton deleteBtn = new JButton(LanguageManager.get("prefs.node_delete", "Delete"));
         deleteBtn.addActionListener(e -> {
             int viewRow = table.getSelectedRow();
             if (viewRow >= 0) {
                 int row = table.convertRowIndexToModel(viewRow);
-                String address = String.valueOf(model.getValueAt(row, 1));
-                String aet = String.valueOf(model.getValueAt(row, 2));
-                DicomNodeManager.getInstance().getNodes().stream()
-                        .filter(n -> n.getAddress().equals(address) && n.getAeTitle().equals(aet))
-                        .findFirst().ifPresent(DicomNodeManager.getInstance()::removeNode);
+                java.util.List<DicomNode> current = DicomNodeManager.getInstance().getNodes();
+                if (row >= 0 && row < current.size()) {
+                    DicomNodeManager.getInstance().removeNode(current.get(row));
+                }
                 model.removeRow(row);
             }
         });
@@ -2444,13 +2465,19 @@ public class PreferencesController extends JFrame {
             if (viewRow < 0)
                 return;
             int row = table.convertRowIndexToModel(viewRow);
-            DicomNode node = new DicomNode();
-            node.setAddress(String.valueOf(model.getValueAt(row, 1)));
-            node.setAeTitle(String.valueOf(model.getValueAt(row, 2)));
-            try {
-                node.setPort(Integer.parseInt(String.valueOf(model.getValueAt(row, 3))));
-            } catch (NumberFormatException ex) {
-                return;
+            java.util.List<DicomNode> current = DicomNodeManager.getInstance().getNodes();
+            final DicomNode node;
+            if (row >= 0 && row < current.size()) {
+                node = current.get(row);
+            } else {
+                node = new DicomNode();
+                node.setAddress(String.valueOf(model.getValueAt(row, 1)));
+                node.setAeTitle(String.valueOf(model.getValueAt(row, 2)));
+                try {
+                    node.setPort(Integer.parseInt(String.valueOf(model.getValueAt(row, 3))));
+                } catch (NumberFormatException ex) {
+                    return;
+                }
             }
             new Thread(() -> {
                 try {
@@ -2469,15 +2496,8 @@ public class PreferencesController extends JFrame {
             try {
                 JFileChooser chooser = new JFileChooser();
                 if (chooser.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
-                    java.util.List<DicomNode> export = new java.util.ArrayList<>();
-                    for (int r = 0; r < model.getRowCount(); r++) {
-                        DicomNode n = new DicomNode(String.valueOf(model.getValueAt(r, 8)),
-                                String.valueOf(model.getValueAt(r, 2)),
-                                String.valueOf(model.getValueAt(r, 1)),
-                                Integer.parseInt(String.valueOf(model.getValueAt(r, 3))));
-                        export.add(n);
-                    }
-                    new com.fasterxml.jackson.databind.ObjectMapper().writeValue(chooser.getSelectedFile(), export);
+                    new com.fasterxml.jackson.databind.ObjectMapper()
+                            .writeValue(chooser.getSelectedFile(), DicomNodeManager.getInstance().getNodes());
                 }
             } catch (Exception ex) {
                 JOptionPane.showMessageDialog(this, ex.getMessage());
@@ -2492,9 +2512,7 @@ public class PreferencesController extends JFrame {
                             .readValue(chooser.getSelectedFile(), DicomNode[].class);
                     for (DicomNode node : loaded) {
                         DicomNodeManager.getInstance().addNode(node);
-                        model.addRow(new Object[] { true, node.getAddress(), node.getAeTitle(),
-                                String.valueOf(node.getPort()),
-                                false, "C-MOVE", true, "No", node.getName(), "Explicit Little Endian" });
+                        model.addRow(toNodeTableRow(node));
                     }
                 } catch (Exception ex) {
                     JOptionPane.showMessageDialog(this, ex.getMessage());
@@ -2507,6 +2525,7 @@ public class PreferencesController extends JFrame {
         nodeButtons.add(loadNodes);
         nodeButtons.add(verifyBtn);
         nodeButtons.add(addBtn);
+        nodeButtons.add(editBtn);
         nodeButtons.add(deleteBtn);
         nodes.add(nodeButtons);
         nodes.add(preferenceTextRow("prefs.loc.sync_url", "Automatically sync the DICOM Nodes list from this URL:",
@@ -2732,6 +2751,8 @@ public class PreferencesController extends JFrame {
         JPanel options = preferenceSection(LanguageManager.get("prefs.web.options", "Options"));
         options.add(ck("webserver.wadoEnabled", true,
                 LanguageManager.get("prefs.wado.enable", "Activate WADO Server at /wado")));
+        options.add(ck("webserver.stowrsEnabled", false,
+                LanguageManager.get("prefs.stow_rs.enable", "Enable STOW-RS at /dicom-web/studies")));
         options.add(ck("webserver.wadoIdentifiedOnly", true,
                 LanguageManager.get("prefs.web.wado_only", "Only accept WADO request from identified user")));
         options.add(ck("webserver.authorizeWeasisHoros", true,
@@ -2972,50 +2993,152 @@ public class PreferencesController extends JFrame {
         return p;
     }
 
+    private static Object[] toNodeTableRow(DicomNode node) {
+        if (node.isDicomWeb()) {
+            String url = node.effectiveDicomWebBaseUrl();
+            String tls = url.toLowerCase(java.util.Locale.ROOT).startsWith("https://") ? "Yes" : "No";
+            return new Object[] { true, url, "DICOMweb", "-", true, "WADO-RS", true, tls,
+                    node.getName(), "DICOMweb (QIDO/WADO/STOW)" };
+        }
+        return new Object[] { true, node.getAddress(), node.getAeTitle(), String.valueOf(node.getPort()),
+                false, "C-MOVE", true, "No", node.getName(), "Explicit Little Endian" };
+    }
+
     private void showNodeEditor(DicomNode node, Runnable onSave) {
-        JDialog dialog = new JDialog(this, LanguageManager.get("prefs.dicom_node.title", "Add DICOM Node"), true);
-        dialog.setSize(380, 260);
+        boolean isNew = (node.getName() == null || node.getName().isEmpty())
+                && (node.getAddress() == null || node.getAddress().isEmpty())
+                && node.effectiveDicomWebBaseUrl().isEmpty();
+        JDialog dialog = new JDialog(this,
+                isNew ? LanguageManager.get("prefs.dicom_node.title", "Add DICOM Node")
+                        : LanguageManager.get("prefs.dicom_node.edit_title", "Edit DICOM Node"),
+                true);
+        dialog.setSize(480, 440);
         dialog.setLocationRelativeTo(this);
-        dialog.setLayout(new GridLayout(6, 2, 5, 5));
-        boolean isNew = (node.getName() == null || node.getName().isEmpty());
+        dialog.setLayout(new BorderLayout(8, 8));
+
+        JPanel form = new JPanel(new GridLayout(0, 2, 6, 6));
+        form.setBorder(BorderFactory.createEmptyBorder(10, 10, 4, 10));
+
+        JComboBox<String> protocolCombo = new JComboBox<>(new String[] {
+                "DIMSE (C-FIND / C-MOVE / C-STORE)",
+                "DICOMweb (QIDO-RS / WADO-RS / STOW-RS)"
+        });
+        protocolCombo.setSelectedIndex(node.isDicomWeb() ? 1 : 0);
 
         JTextField nameF = new JTextField(node.getName() != null ? node.getName() : "");
         JTextField aetF = new JTextField(node.getAeTitle() != null ? node.getAeTitle() : "");
         JTextField addrF = new JTextField(node.getAddress() != null ? node.getAddress() : "");
         JTextField portF = new JTextField(String.valueOf(node.getPort() > 0 ? node.getPort() : 11112));
 
-        dialog.add(new JLabel(LanguageManager.get("prefs.node.name", "Name:")));
-        dialog.add(nameF);
-        dialog.add(new JLabel(LanguageManager.get("prefs.ae_title", "AETitle:")));
-        dialog.add(aetF);
-        dialog.add(new JLabel(LanguageManager.get("prefs.node.address", "Address:")));
-        dialog.add(addrF);
-        dialog.add(new JLabel(LanguageManager.get("prefs.node.port", "Port:")));
-        dialog.add(portF);
+        JTextField baseUrlF = new JTextField(node.effectiveDicomWebBaseUrl());
+        JComboBox<String> authCombo = new JComboBox<>(new String[] { "NONE", "BASIC", "BEARER" });
+        authCombo.setSelectedItem(node.getAuthType());
+        JTextField userF = new JTextField(node.getUsername() != null ? node.getUsername() : "");
+        JPasswordField secretF = new JPasswordField(node.getAuthSecret() != null ? node.getAuthSecret() : "");
+        JTextField qidoPathF = new JTextField(node.getQidoPath() != null ? node.getQidoPath() : "");
+        JTextField wadoPathF = new JTextField(node.getWadoPath() != null ? node.getWadoPath() : "");
+        JTextField stowPathF = new JTextField(node.getStowPath() != null ? node.getStowPath() : "");
 
+        form.add(new JLabel(LanguageManager.get("prefs.node.protocol", "Protocol:")));
+        form.add(protocolCombo);
+        form.add(new JLabel(LanguageManager.get("prefs.node.name", "Name:")));
+        form.add(nameF);
+        form.add(new JLabel(LanguageManager.get("prefs.ae_title", "AETitle:")));
+        form.add(aetF);
+        form.add(new JLabel(LanguageManager.get("prefs.node.address", "Address:")));
+        form.add(addrF);
+        form.add(new JLabel(LanguageManager.get("prefs.node.port", "Port:")));
+        form.add(portF);
+        form.add(new JLabel(LanguageManager.get("prefs.node.dicomweb_url", "DICOMweb Base URL:")));
+        form.add(baseUrlF);
+        form.add(new JLabel(LanguageManager.get("prefs.node.auth_type", "Auth Type:")));
+        form.add(authCombo);
+        form.add(new JLabel(LanguageManager.get("prefs.node.username", "Username:")));
+        form.add(userF);
+        form.add(new JLabel(LanguageManager.get("prefs.node.secret", "Token / Password (or env:VAR):")));
+        form.add(secretF);
+        form.add(new JLabel(LanguageManager.get("prefs.node.qido_path", "QIDO Path (optional):")));
+        form.add(qidoPathF);
+        form.add(new JLabel(LanguageManager.get("prefs.node.wado_path", "WADO Path (optional):")));
+        form.add(wadoPathF);
+        form.add(new JLabel(LanguageManager.get("prefs.node.stow_path", "STOW Path (optional):")));
+        form.add(stowPathF);
+
+        Runnable syncFieldStates = () -> {
+            boolean dw = protocolCombo.getSelectedIndex() == 1;
+            aetF.setEnabled(!dw);
+            addrF.setEnabled(!dw);
+            portF.setEnabled(!dw);
+            baseUrlF.setEnabled(dw);
+            authCombo.setEnabled(dw);
+            String auth = String.valueOf(authCombo.getSelectedItem());
+            userF.setEnabled(dw && "BASIC".equals(auth));
+            secretF.setEnabled(dw && !"NONE".equals(auth));
+            qidoPathF.setEnabled(dw);
+            wadoPathF.setEnabled(dw);
+            stowPathF.setEnabled(dw);
+        };
+        protocolCombo.addActionListener(e -> syncFieldStates.run());
+        authCombo.addActionListener(e -> syncFieldStates.run());
+        syncFieldStates.run();
+
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 8));
         JButton saveBtn = new JButton(
                 isNew ? LanguageManager.get("prefs.node_add", "Add") : LanguageManager.get("prefs.node_save", "Save"));
         saveBtn.addActionListener(e -> {
-            try {
-                node.setName(nameF.getText());
-                node.setAeTitle(aetF.getText());
-                node.setAddress(addrF.getText());
-                node.setPort(Integer.parseInt(portF.getText()));
-                if (isNew)
-                    DicomNodeManager.getInstance().addNode(node);
-                else
-                    DicomNodeManager.getInstance().saveNodes();
-                onSave.run();
-                dialog.dispose();
-            } catch (Exception ex) {
-                JOptionPane.showMessageDialog(dialog,
-                        LanguageManager.get("prefs.invalid_port", "Invalid port number."));
+            boolean dw = protocolCombo.getSelectedIndex() == 1;
+            if (dw) {
+                String baseUrl = baseUrlF.getText().trim();
+                String lower = baseUrl.toLowerCase(java.util.Locale.ROOT);
+                if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+                    JOptionPane.showMessageDialog(dialog,
+                            LanguageManager.get("prefs.node.invalid_dicomweb_url",
+                                    "DICOMweb Base URL must start with http:// or https://"));
+                    return;
+                }
+                node.setProtocolType(DicomNode.ProtocolType.DICOMWEB);
+                node.setUseWADO(true);
+                node.setDicomWebBaseUrl(baseUrl);
+                node.setWadoURL(baseUrl);
+                node.setAuthType(String.valueOf(authCombo.getSelectedItem()));
+                node.setUsername(userF.getText().trim());
+                node.setAuthSecret(new String(secretF.getPassword()));
+                node.setQidoPath(qidoPathF.getText().trim());
+                node.setWadoPath(wadoPathF.getText().trim());
+                node.setStowPath(stowPathF.getText().trim());
+                if (node.getAeTitle() == null) {
+                    node.setAeTitle("DICOMWEB");
+                }
+            } else {
+                int port;
+                try {
+                    port = Integer.parseInt(portF.getText().trim());
+                } catch (NumberFormatException ex) {
+                    JOptionPane.showMessageDialog(dialog,
+                            LanguageManager.get("prefs.invalid_port", "Invalid port number."));
+                    return;
+                }
+                node.setProtocolType(DicomNode.ProtocolType.DIMSE);
+                node.setUseWADO(false);
+                node.setAeTitle(aetF.getText().trim());
+                node.setAddress(addrF.getText().trim());
+                node.setPort(port);
             }
+            node.setName(nameF.getText().trim());
+            if (isNew)
+                DicomNodeManager.getInstance().addNode(node);
+            else
+                DicomNodeManager.getInstance().saveNodes();
+            onSave.run();
+            dialog.dispose();
         });
-        dialog.add(saveBtn);
         JButton cancelBtn = new JButton(LanguageManager.get("prefs.cancel", "Cancel"));
         cancelBtn.addActionListener(e -> dialog.dispose());
-        dialog.add(cancelBtn);
+        buttons.add(cancelBtn);
+        buttons.add(saveBtn);
+
+        dialog.add(form, BorderLayout.CENTER);
+        dialog.add(buttons, BorderLayout.SOUTH);
         dialog.setVisible(true);
     }
 

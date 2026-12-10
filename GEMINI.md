@@ -19,9 +19,9 @@
 
 | パス | 役割 | AIへの注意事項 |
 | :--- | :--- | :--- |
-| **`src/main/java/com/oculus/jj/`** | **OculusJJ 本体ソースコード**（106 Javaファイル） | **実装・修正はここに対して行う。** |
+| **`src/main/java/com/oculus/jj/`** | **OculusJJ 本体ソースコード**（109 Javaファイル） | **実装・修正はここに対して行う。** |
 | **`src/main/java/org/dcm4che3/opencv/`** | OpenCV Native ImageIO ブリッジ（19 Javaファイル） | `weasis-core-img` 4.12.2と連携してJPEG/JPEG2000/JPEG-LS圧縮DICOMをデコードするカスタム組み込みコード。 |
-| **全体** | 本体・ネイティブブリッジ合計125 Javaファイル | ルート直下の参照用アップストリームソースとは別管理。 |
+| **全体** | 本体・ネイティブブリッジ合計128 Javaファイル | ルート直下の参照用アップストリームソースとは別管理。 |
 | **`src/main/resources/`** | リソースファイル | `i18n/messages_ja.properties`, `messages_en.properties`（日英辞書）、`native/`（OS別OpenCVネイティブライブラリ）。 |
 | **`PORT_STATUS.md`** | **実装進捗・変更履歴のマスタードキュメント** | 何が実装済みで何が未実装か、直近でどう実装されたかの事実確認に最優先で参照すること。 |
 | **`docs/`** | ポーティング設計書・差分分析 | `docs/PortingGuide/`（アーキテクチャ、DICOM、UI、MPR/CPR解析）、`docs/diff/gap-analysis.md`（ツールバー等のHoros比較）。 |
@@ -105,9 +105,10 @@ Horos (Objective-C) のクラス構造・メソッド名を可能な限り対応
 | 役割 | Horos (Obj-C) | OculusJJ (Java) | 説明 |
 | :--- | :--- | :--- | :--- |
 | PACS Query / Retrieve UI | `QueryController.m` | `ui/QueryController.java`<br>`ui/PACSQuerySettingsDialog.java` | PACS検索ウィンドウ、Auto-Query（定期自動検索）、リモートStudyのローカルDB登録、C-MOVE取得。 |
-| DICOM通信サービス | `DCMNetService` | `model/DicomService.java`<br>`model/DicomStoreSCP.java`<br>`model/DicomNodeManager.java` | `dcm4che-net` を用いた C-ECHO, C-FIND, C-MOVE SCU、C-STORE SCU（送信）および C-STORE SCP（バックグラウンド受信サーバー）。 |
+| DICOM通信サービス | `DCMNetService` | `model/DicomService.java`<br>`model/DicomStoreSCP.java`<br>`model/DicomNodeManager.java` | `dcm4che-net` を用いた C-ECHO, C-FIND, C-MOVE SCU、C-STORE SCU（送信）および C-STORE SCP（バックグラウンド受信サーバー）。DICOMwebノードの場合は `DicomWebClient` へ分岐。 |
+| DICOMwebクライアント | — (OculusJJ拡張) | `model/DicomWebClient.java`<br>`model/DicomJsonUtils.java`<br>`model/MultipartRelatedCodec.java` | QIDO-RS / WADO-RS / STOW-RS クライアント（HTTPS・Basic/Bearer認証、`multipart/related`・PS3.18 DICOM JSON 対応）。 |
 | Bonjour ノード探索 | `BonjourBrowser.m` | `ui/BonjourBrowser.java` | `JmDNS` (`_dicom._tcp.local.`) によるDICOMノードの自動検出・TXTレコード解析・ブラウザ画面のソース一覧連携。 |
-| 内蔵Webサーバー | `WebPortal` | `model/WebServerService.java` | HTTP経由でのStudy/Series一覧閲覧・DICOM配信サービス。 |
+| 内蔵Webサーバー | `WebPortal` | `model/WebServerService.java` | HTTP経由での WADO-URI (`/wado`) および DICOMweb (`/dicom-web` QIDO-RS / WADO-RS / STOW-RS) 配信・受信サービス。 |
 | レポート・Key Image出力 | `DicomReport` / Key Image | `model/DicomReport.java`<br>`BrowserController` 内メソッド | HTMLレポート生成、PDF出力、DICOM SR (`1.2.840.10008.5.1.4.1.1.88.33`) 変換出力、Key Image の DICOM Secondary Capture (`1.2.840.10008.5.1.4.1.1.7`) シリーズ出力。 |
 | ローカル優先LLM草稿支援 | — (OculusJJ独自拡張) | `ai/AITextClient.java`<br>`ui/AIReportDraftDialog.java` | ローカルOllama（既定 `http://localhost:11434`）およびOpenAI互換API（HTTPS必須）を用いた手入力所見メモからのレポート草稿生成支援。 |
 

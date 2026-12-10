@@ -195,6 +195,9 @@ public class DicomService {
      */
     public boolean echo(DicomNode remoteNode)
             throws IOException, InterruptedException, IncompatibleConnectionException, GeneralSecurityException {
+        if (remoteNode != null && remoteNode.isDicomWeb()) {
+            return DicomWebClient.getInstance().verify(remoteNode);
+        }
         // // logger.info("Starting C-ECHO to {}:{}", remoteNode.getAddress(),
         // remoteNode.getPort());
 
@@ -221,6 +224,9 @@ public class DicomService {
      */
     public List<Attributes> find(DicomNode remoteNode, Attributes keys)
             throws IOException, InterruptedException, IncompatibleConnectionException, GeneralSecurityException {
+        if (remoteNode != null && remoteNode.isDicomWeb()) {
+            return DicomWebClient.getInstance().qidoSearchStudies(remoteNode, keys);
+        }
         // // logger.info("Starting C-FIND to {}:{}", remoteNode.getAddress(),
         // remoteNode.getPort());
         final List<Attributes> results = new ArrayList<>();
@@ -291,6 +297,9 @@ public class DicomService {
      */
     public MoveResult moveWithResult(DicomNode remoteNode, String studyInstanceUID)
             throws IOException, InterruptedException, IncompatibleConnectionException, GeneralSecurityException {
+        if (remoteNode != null && remoteNode.isDicomWeb()) {
+            return DicomWebClient.getInstance().wadoRetrieveStudyToIncoming(remoteNode, studyInstanceUID);
+        }
         if (studyInstanceUID != null) {
             studyInstanceUID = studyInstanceUID.trim();
         }
@@ -402,6 +411,10 @@ public class DicomService {
         if (remoteNode == null || file == null || !file.isFile()) {
             throw new IOException("DICOM file or destination node is unavailable");
         }
+        if (remoteNode.isDicomWeb()) {
+            DicomWebClient.getInstance().stowStore(remoteNode, java.util.Collections.singletonList(file));
+            return;
+        }
 
         Attributes fileMeta;
         Attributes dataset;
@@ -442,6 +455,25 @@ public class DicomService {
                 association.release();
             }
         }
+    }
+
+    /**
+     * 複数DICOMファイルを送信する（DICOMwebの場合はSTOW-RSでバッチ送信）
+     */
+    public int storeFiles(DicomNode remoteNode, java.util.List<java.io.File> files)
+            throws IOException, InterruptedException, IncompatibleConnectionException, GeneralSecurityException {
+        if (remoteNode == null || files == null || files.isEmpty()) {
+            return 0;
+        }
+        if (remoteNode.isDicomWeb()) {
+            return DicomWebClient.getInstance().stowStore(remoteNode, files).sentFiles;
+        }
+        int sent = 0;
+        for (java.io.File file : files) {
+            store(remoteNode, file);
+            sent++;
+        }
+        return sent;
     }
 
     /**
@@ -499,25 +531,15 @@ public class DicomService {
      */
     public static byte[] getWadoRsImage(String baseUrl, String studyUID, String seriesUID, String sopInstanceUID)
             throws IOException {
-        String urlStr = baseUrl.endsWith("/") ? baseUrl : baseUrl + "/";
-        urlStr += "rs/studies/" + studyUID + "/series/" + seriesUID + "/instances/" + sopInstanceUID;
-
-        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) java.net.URI.create(urlStr).toURL()
-                .openConnection();
-        conn.setRequestMethod("GET");
-
-        // AETitleをContent-Typeに設定（WADO-RS仕様）
-        String aet = DicomNodeManager.getInstance().getLocalAET();
-        conn.setRequestProperty("Accept", "application/dicom");
-
-        int responseCode = conn.getResponseCode();
-        if (responseCode != java.net.HttpURLConnection.HTTP_OK) {
-            throw new IOException("WADO-RS request failed with status: " + responseCode);
+        DicomNode node = new DicomNode();
+        node.setProtocolType(DicomNode.ProtocolType.DICOMWEB);
+        node.setDicomWebBaseUrl(baseUrl);
+        try {
+            return DicomWebClient.getInstance().wadoRetrieveInstanceBytes(node, studyUID, seriesUID, sopInstanceUID);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IOException("WADO-RS request interrupted", ex);
         }
-
-        byte[] data = readStreamToBytes(conn.getInputStream());
-        conn.disconnect();
-        return data;
     }
 
     private static byte[] readStreamToBytes(java.io.InputStream is) throws IOException {
@@ -536,48 +558,37 @@ public class DicomService {
      */
     public static String getWadoRsMetadata(String baseUrl, String studyUID, String seriesUID, String sopInstanceUID)
             throws IOException {
-        String urlStr = baseUrl.endsWith("/") ? baseUrl : baseUrl + "/";
-        urlStr += "rs/studies/" + studyUID + "/series/" + seriesUID + "/instances/" + sopInstanceUID;
-
-        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) java.net.URI.create(urlStr).toURL()
-                .openConnection();
-        conn.setRequestMethod("GET");
-        conn.setRequestProperty("Accept", "application/json");
-
-        int responseCode = conn.getResponseCode();
-        if (responseCode != java.net.HttpURLConnection.HTTP_OK) {
-            throw new IOException("WADO-RS metadata request failed with status: " + responseCode);
+        DicomNode node = new DicomNode();
+        node.setProtocolType(DicomNode.ProtocolType.DICOMWEB);
+        node.setDicomWebBaseUrl(baseUrl);
+        try {
+            return DicomWebClient.getInstance().wadoRetrieveInstanceMetadata(node, studyUID, seriesUID, sopInstanceUID);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IOException("WADO-RS metadata request interrupted", ex);
         }
-
-        String json = new String(readStreamToBytes(conn.getInputStream()), "UTF-8");
-        conn.disconnect();
-        return json;
     }
 
     /**
      * STOW-RS: DICOM画像をHTTP POSTで送信する（REST API）
      */
     public static void postStowRsImage(String baseUrl, byte[] dicomData) throws IOException {
-        String urlStr = baseUrl.endsWith("/") ? baseUrl : baseUrl + "/";
-        urlStr += "stow-rs/metadata";
-
-        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) java.net.URI.create(urlStr).toURL()
-                .openConnection();
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setRequestProperty("Content-Type", "application/dicom");
-
-        try (java.io.OutputStream os = conn.getOutputStream()) {
-            os.write(dicomData);
-            os.flush();
+        if (dicomData == null || dicomData.length == 0) {
+            throw new IOException("Empty DICOM payload");
         }
-
-        int responseCode = conn.getResponseCode();
-        if (responseCode != java.net.HttpURLConnection.HTTP_OK &&
-                responseCode != java.net.HttpURLConnection.HTTP_CREATED) {
-            throw new IOException("STOW-RS POST failed with status: " + responseCode);
+        java.nio.file.Path tempFile = java.nio.file.Files.createTempFile("oculus-stow-", ".dcm");
+        try {
+            java.nio.file.Files.write(tempFile, dicomData);
+            DicomNode node = new DicomNode();
+            node.setProtocolType(DicomNode.ProtocolType.DICOMWEB);
+            node.setDicomWebBaseUrl(baseUrl);
+            DicomWebClient.getInstance().stowStore(node, java.util.Collections.singletonList(tempFile.toFile()));
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IOException("STOW-RS POST interrupted", ex);
+        } finally {
+            java.nio.file.Files.deleteIfExists(tempFile);
         }
-        conn.disconnect();
     }
 
     /**

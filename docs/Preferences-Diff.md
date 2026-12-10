@@ -250,7 +250,7 @@
 | Authorize users to restore password by email (see below) (ON) | なし | NEW |
 | Duration for temporary user: 60 days | なし | NEW |
 | Emails: Email Engine: **Mail.app** / Built-in SMTP; Email Address: [ ]; Issue automatic notifications when adding studies, send them every: 1 minutes | なし | NEW |
-| STOW-RS / Base URL（現行のみ） | 実機に無い | 維持 or 廃止 |
+| STOW-RS / Base URL（現行のみ） | `webserver.stowrsEnabled` + `DicomNode` (DICOMweb) | 実装済み（`/dicom-web/studies`） |
 
 ### 14. On-Demand
 | HOROS 実機項目 | OculusJJ 現状 | 差分 |
@@ -310,7 +310,7 @@ Connected to runtime behavior:
 - On-Demand toolbar search invokes PACS C-FIND; All Fields queries supported study-level attributes and merges results by Study UID. Partial local studies can trigger background C-MOVE when On-Demand is enabled (`BrowserController` / `QueryController`).
 - Enabled Smart Albums issue C-FIND with Study Date/Modality filters; Last hour results are filtered by Study Date/Time. Auto-retrieve rows C-MOVE only when the remote image count exceeds the local count (`QueryController`).
 - Enabled AutoRouting rules send newly imported DICOM images through C-STORE to a destination node matched by name, AETitle, or host:port. The filter field supports `*` or semicolon-separated `key=value` conditions for modality, patientID, studyDescription, seriesDescription, accessionNumber, and studyUID (`DicomDatabase`).
-- Built-in HTTP server lifecycle follows the Web Server preference and serves local DICOM instances over `/wado` by Study/Series/SOP Instance UID; TLS/auth-required modes fail closed until configured (`WebServerService`).
+- Built-in HTTP server lifecycle follows the Web Server preference and serves local DICOM instances over `/wado` (WADO-URI) and `/dicom-web` (QIDO-RS / WADO-RS / STOW-RS); TLS/auth-required modes fail closed until configured (`WebServerService`).
 - General preferences reset and XML import/export.
 
 ## Runtime Integration Progress (2026-10-31)
@@ -345,4 +345,4 @@ Still requiring real service/domain integration:
 - Web Server HTTPS/TLS, user authentication/administration, notifications, and email delivery. WADO returns 401 when identified-user/authentication is required because user management is not implemented.
 - Remaining viewer export/display toggles (crop-on-export, tiled-view export, open-after-export, CLUT bar retention on screenshot).
 
-Tests: `DicomPixTest` covers VOI LUT input clamping, 8/16-bit scaling, MONOCHROME1 inversion, SUV weight/dose scaling, half-life correction, invalid parameter rejection, Patient UID field selection/compatibility, skew/kurt moment computation (symmetric distribution, right-skew detection, constant samples, empty input), and DICOM Print attribute builders (Film Session / Film Box / Grayscale Image Box). `DicomDatabaseTest` covers routing wildcard matches. `DicomDirectoryUtilsTest` covers referenced-file resolution and traversal rejection. `WebServerServiceTest` exercises HTTP startup and WADO request validation. Full `./gradlew test` passes.
+Tests: `DicomPixTest` covers VOI LUT input clamping, 8/16-bit scaling, MONOCHROME1 inversion, SUV weight/dose scaling, half-life correction, invalid parameter rejection, Patient UID field selection/compatibility, skew/kurt moment computation (symmetric distribution, right-skew detection, constant samples, empty input), and DICOM Print attribute builders (Film Session / Film Box / Grayscale Image Box). `DicomDatabaseTest` covers routing wildcard matches. `DicomDirectoryUtilsTest` covers referenced-file resolution and traversal rejection. `WebServerServiceTest` exercises HTTP startup and WADO request validation. `DicomWebTest` covers DICOM JSON round-trip, `multipart/related` binary round-trip, Bearer-authenticated QIDO-RS / WADO-RS / STOW-RS client flows, and `/dicom-web/studies` server endpoints. Full `./gradlew test` passes.

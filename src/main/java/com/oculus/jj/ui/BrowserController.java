@@ -16227,6 +16227,17 @@ public class BrowserController extends JFrame {
 
             @Override
             protected Integer doInBackground() {
+                if (node.isDicomWeb()) {
+                    try {
+                        publish(0);
+                        int sent = com.oculus.jj.model.DicomService.getInstance().storeFiles(node, files);
+                        publish(files.size() - 1);
+                        return sent;
+                    } catch (Exception ex) {
+                        failures.add(ex.getMessage());
+                        return 0;
+                    }
+                }
                 int sent = 0;
                 for (int i = 0; i < files.size() && !progress.isCanceled(); i++) {
                     java.io.File file = files.get(i);

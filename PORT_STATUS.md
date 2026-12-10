@@ -1,9 +1,19 @@
 # OculusJJ HOROS Java Port - 実装状況サマリー
 
-> **更新日:** 2026-11-23 (獣医心臓計測ROI: VHS / VLAS / M-VLAS を追加) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
-> **Javaソースファイル数:** 125 Javaファイル（本体106 + OpenCVブリッジ19）
+> **更新日:** 2026-12-10 (DICOMweb: QIDO-RS / WADO-RS / STOW-RS 対応) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
+> **Javaソースファイル数:** 128 Javaファイル（本体109 + OpenCVブリッジ19）
 > **HOROS-20240407参照ソース:** 337 .m, 1088 .h, 205 .mm (Objective-C/Cocoa)
 > **依存関係:** dcm4che-core 5.34.1 / LWJGL 3.2.3 / SQLite JDBC 3.44.1
+
+## [2026-12-10 更新] — DICOMweb (QIDO-RS / WADO-RS / STOW-RS) 対応
+
+- `DicomJsonUtils.java` (新規): DICOM PS3.18 Annex F (DICOM JSON Model) と `Attributes` の相互変換（`PN`, 数値型, `SQ` シーケンス対応）。
+- `MultipartRelatedCodec.java` (新規): `multipart/related; type="application/dicom"` のバイト配列ベース エンコード・デコード。
+- `DicomWebClient.java` (新規): Java `HttpClient` による QIDO-RS（Study/Series 検索・Verify）、WADO-RS（Study/Series/Instance/Metadata 取得および `INCOMING` 保存）、STOW-RS（バッチ `multipart/related` 送信）を実装。HTTPS・Basic認証・Bearer Token認証（`env:VAR_NAME` 形式の環境変数参照含む）に対応。
+- `DicomNode.java` / `DicomService.java`: `ProtocolType`（`DIMSE` / `DICOMWEB`）、`dicomWebBaseUrl`、任意の QIDO/WADO/STOW パス、認証設定を追加し、`echo` / `find` / `moveWithResult` / `store` / `storeFiles` が DICOMweb ノードに対して自動分岐するよう統合。`QueryController` と `BrowserController.exportToPACS()` が DICOMweb で動作。
+- `PreferencesController.java`: Locations ペインのノード編集ボタン・ダブルクリック編集・Verify 連携を拡張し、ノードエディタで DIMSE / DICOMweb・認証方式を設定可能化。Web Server ペインに `webserver.stowrsEnabled` チェックボックスを追加。
+- `WebServerService.java`: 既存の `/wado` (WADO-URI) に加えて `/dicom-web` コンテキストを追加し、QIDO-RS（`/studies`, `/studies/{uid}/series`, `.../instances`）、WADO-RS（`/studies/{uid}`, `.../series/{uid}`, `.../instances/{uid}`, `.../metadata`）、STOW-RS（`POST /studies`）を提供。
+- `DicomWebTest.java` (新規): DICOM JSON 往復、`multipart/related` バイナリ往復、モックサーバーに対する Bearer 認証付き QIDO-RS / WADO-RS / STOW-RS、`WebServerService` の `/dicom-web/studies` 応答および STOW-RS 無効時の 403 拒否を検証。
 
 ## [2026-11-23 更新] — 獣医心臓計測ROI
 
