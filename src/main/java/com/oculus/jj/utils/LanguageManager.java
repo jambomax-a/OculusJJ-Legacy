@@ -2,8 +2,8 @@ package com.oculus.jj.utils;
 
 import java.io.*;
 import java.net.*;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
-import java.util.ResourceBundle;
 
 /**
  * LanguageManager - Handles localization for the application.
@@ -58,43 +58,43 @@ public class LanguageManager {
                 String fileName = "messages_" + locale + ".properties";
                 File file = new File(langDir, fileName);
                 if (file.exists()) {
-                    try (BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file))) {
-                        properties.load(bis);
-                        // System.out.println("[LanguageManager] Loaded external properties: " +
-                        // file.getAbsolutePath());
+                    try (InputStreamReader reader = new InputStreamReader(
+                            new BufferedInputStream(new FileInputStream(file)), StandardCharsets.UTF_8)) {
+                        properties.load(reader);
                     } catch (IOException e) {
-                        // System.err.println("[LanguageManager] Error loading external property file: "
-                        // + e.getMessage());
                     }
-                } else {
-                    // System.err.println("[LanguageManager] External property file not found: " +
-                    // file.getAbsolutePath());
                 }
             }
 
             if (properties == null || properties.isEmpty()) {
-                // Fallback to internal resources if external failed or doesn't exist
-                ResourceBundle bundle = ResourceBundle.getBundle("i18n.messages_" + locale);
-                properties = new Properties();
-                for (String key : bundle.keySet()) {
-                    properties.setProperty(key, bundle.getString(key));
+                // Fallback to internal resources (UTF-8 explicit for Java 8 compatibility)
+                properties = loadInternalUtf8Properties(locale);
+                if (properties.isEmpty() && !"en".equals(locale)) {
+                    properties = loadInternalUtf8Properties("en");
                 }
-                // System.out.println("[LanguageManager] Loaded internal properties for: " +
-                // locale);
             }
         } catch (Exception e) {
-            // System.err.println("[LanguageManager] Failed to load language " + locale + ",
-            // falling back to English.");
             try {
-                ResourceBundle bundle = ResourceBundle.getBundle("i18n.messages_en");
-                properties = new Properties();
-                for (String key : bundle.keySet()) {
-                    properties.setProperty(key, bundle.getString(key));
-                }
+                properties = loadInternalUtf8Properties("en");
             } catch (Exception ex) {
                 ex.printStackTrace();
             }
         }
+    }
+
+    private Properties loadInternalUtf8Properties(String locale) {
+        Properties props = new Properties();
+        String resourcePath = DEFAULT_INTERNAL_PATH + "messages_" + locale + ".properties";
+        try (InputStream is = LanguageManager.class.getResourceAsStream(resourcePath)) {
+            if (is != null) {
+                try (InputStreamReader reader = new InputStreamReader(is, StandardCharsets.UTF_8)) {
+                    props.load(reader);
+                }
+            }
+        } catch (IOException e) {
+            e.printStackTrace();
+        }
+        return props;
     }
 
     public String getString(String key) {

@@ -39,7 +39,7 @@ public class OculusJJApp {
     private static void loadOpenCVNativeLibrary() {
         try {
             loadOpenCVNativeLibraryInternal();
-        } catch (UnsatisfiedLinkError | Exception e) {
+        } catch (Throwable e) {
             // OpenCVネイティブライブラリの読み込み失敗は致命的ではない
             // （未圧縮DICOMや標準JPEGはdcm4che-imageioで読める）
             System.err.println("WARNING: Failed to load OpenCV native library: " + e.getMessage());
@@ -218,44 +218,19 @@ public class OculusJJApp {
             // これにより、DicomImageReaderはJava実装のJPEGデコンプレッサーを使用する
             boolean opencvAvailable = false;
             try {
-                // OpenCVネイティブライブラリが利用可能か確認
-                // NativeImageReaderが使用できるかテスト
-                Class.forName("org.dcm4che3.opencv.NativeImageReader");
-                // ネイティブライブラリのロードを試みる（実際には使用時にロードされる）
-                // ここでは、クラスが存在するかどうかのみ確認
-                opencvAvailable = true;
-            } catch (ClassNotFoundException e) {
-                // // System.out.println("INFO: NativeImageReader not available. Will use
-                // Java-based JPEG decompressor.");
+                org.dcm4che3.opencv.NativeJPEGImageReaderSpi jpegCvSpi = new org.dcm4che3.opencv.NativeJPEGImageReaderSpi();
+                registry.registerServiceProvider(jpegCvSpi, ImageReaderSpi.class);
+                Class<?> nativeImageReaderClass = Class.forName("org.dcm4che3.opencv.NativeImageReader");
+                Object avail = nativeImageReaderClass.getMethod("isAvailable").invoke(null);
+                opencvAvailable = Boolean.TRUE.equals(avail);
+            } catch (Throwable e) {
+                System.err.println("WARNING: OpenCV/Weasis ImageIO unavailable (" + e.getClass().getSimpleName()
+                        + "). Using Pure Java ImageIO codecs.");
                 opencvAvailable = false;
             }
 
-            if (opencvAvailable) {
-                try {
-                    org.dcm4che3.opencv.NativeJPEGImageReaderSpi jpegCvSpi = new org.dcm4che3.opencv.NativeJPEGImageReaderSpi();
-                    registry.registerServiceProvider(jpegCvSpi, ImageReaderSpi.class);
-                    // // System.out.println(
-                    // // "INFO: NativeJPEGImageReaderSpi registered successfully (JPEG compressed
-                    // DICOM images - jpeg-cv)");
-                    // // System.out.println(
-                    // // "INFO: Note: OpenCV native library must be available at runtime for
-                    // NativeImageReader to work.");
-                } catch (NoClassDefFoundError e) {
-                    // // System.err.println(
-                    // // "WARNING: weasis-core-img not found. JPEG compressed DICOM images
-                    // (jpeg-cv) may not be readable.");
-                    // // System.err.println("WARNING: Will fall back to Java-based JPEG
-                    // decompressor.");
-                } catch (Exception e) {
-                    // // System.err.println("WARNING: Failed to register NativeJPEGImageReaderSpi:
-                    // " + e.getMessage());
-                    // // System.err.println("WARNING: Will fall back to Java-based JPEG
-                    // decompressor.");
-                }
-            } else {
-                // // System.out.println(
-                // // "INFO: NativeJPEGImageReaderSpi not registered. Will use Java-based JPEG
-                // decompressor for JPEG compressed DICOM images.");
+            if (!opencvAvailable) {
+                configurePureJavaImageReaderFactory();
             }
 
             // HOROS-20240407準拠: RLE Lossless ImageReaderSpiを登録
@@ -337,21 +312,57 @@ public class OculusJJApp {
                 try {
                     java.lang.reflect.Method loadMethod = nativeImageReaderClass.getMethod("isAvailable");
                     Object isAvailable = loadMethod.invoke(null);
-                    // // System.out.println("INFO: NativeImageReader.isAvailable() = " +
-                    // isAvailable);
-                } catch (Exception e) {
-                    // // System.out.println("INFO: Could not check NativeImageReader availability:
-                    // " + e.getMessage());
+                } catch (Throwable e) {
+                    // Java 8 環境等ではスキップ
                 }
-            } catch (ClassNotFoundException e) {
-                // // System.out.println(
-                // // "WARNING: NativeImageReader class not found. JPEG compressed DICOM images
-                // may not be readable.");
+            } catch (Throwable e) {
+                // NativeImageReader 利用不可時はスキップ
             }
-        } catch (Exception e) {
-            // // System.err.println("WARNING: Failed to initialize ImageIO plugins: " +
-            // e.getMessage());
+        } catch (Throwable e) {
             e.printStackTrace();
+        }
+    }
+
+    private static void configurePureJavaImageReaderFactory() {
+        try {
+            org.dcm4che3.imageio.codec.ImageReaderFactory factory =
+                    org.dcm4che3.imageio.codec.ImageReaderFactory.getDefault();
+            String jpegClass = null;
+            try {
+                Class.forName("com.twelvemonkeys.imageio.plugins.jpeg.JPEGImageReader");
+                jpegClass = "com.twelvemonkeys.imageio.plugins.jpeg.JPEGImageReader";
+            } catch (Throwable ignored) {
+                jpegClass = "com.sun.imageio.plugins.jpeg.JPEGImageReader";
+            }
+            String[] jpegUids = {
+                "1.2.840.10008.1.2.4.50",
+                "1.2.840.10008.1.2.4.51",
+                "1.2.840.10008.1.2.4.53",
+                "1.2.840.10008.1.2.4.55",
+                "1.2.840.10008.1.2.4.57",
+                "1.2.840.10008.1.2.4.70"
+            };
+            for (String uid : jpegUids) {
+                factory.put(uid, new org.dcm4che3.imageio.codec.ImageReaderFactory.ImageReaderParam(
+                        "JPEG", jpegClass, (String) null));
+            }
+            try {
+                Class.forName("com.github.jaiimageio.jpeg2000.impl.J2KImageReader");
+                String[] j2kUids = {
+                    "1.2.840.10008.1.2.4.90",
+                    "1.2.840.10008.1.2.4.91",
+                    "1.2.840.10008.1.2.4.201",
+                    "1.2.840.10008.1.2.4.202",
+                    "1.2.840.10008.1.2.4.203"
+                };
+                for (String uid : j2kUids) {
+                    factory.put(uid, new org.dcm4che3.imageio.codec.ImageReaderFactory.ImageReaderParam(
+                            "jpeg2000", "com.github.jaiimageio.jpeg2000.impl.J2KImageReader", (String) null));
+                }
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable e) {
+            System.err.println("WARNING: Failed to configure Pure Java ImageReaderFactory: " + e.getMessage());
         }
     }
 
@@ -520,13 +531,17 @@ public class OculusJJApp {
                     splash.closeSafely();
                 }
 
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 if (splash != null) {
                     splash.closeSafely();
                 }
-                // デバッグログを出力（エラー原因を特定するため）
-                // // System.err.println("Failed to start OculusJJ: " + e.getMessage());
                 e.printStackTrace();
+                try {
+                    javax.swing.JOptionPane.showMessageDialog(null,
+                            "Failed to start OculusJJ:\n" + e.getClass().getSimpleName() + ": " + e.getMessage(),
+                            "OculusJJ Startup Error", javax.swing.JOptionPane.ERROR_MESSAGE);
+                } catch (Throwable ignored) {
+                }
                 System.exit(1);
             }
         });

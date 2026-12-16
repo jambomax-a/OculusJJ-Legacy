@@ -182,7 +182,11 @@ if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 if (Test-Path $TarPath) { Remove-Item -Force $TarPath }
 
 $ArchiveScript = Join-Path $RootDir "scripts\package_mac_archives.py"
+$IconsDir = Join-Path $RootDir "src\main\resources\icons"
 $PyArgs = @($ArchiveScript, "--app-dir", $AppDir, "--tar-gz", $TarPath, "--zip", $ZipPath)
+if (Test-Path $IconsDir) {
+    $PyArgs += @("--icons-dir", $IconsDir)
+}
 if ($IncludeJRE -and (Test-Path (Join-Path $OutputDir "temurin8_jre_mac.tar.gz"))) {
     $PyArgs += @("--jre-tar", (Join-Path $OutputDir "temurin8_jre_mac.tar.gz"))
 }

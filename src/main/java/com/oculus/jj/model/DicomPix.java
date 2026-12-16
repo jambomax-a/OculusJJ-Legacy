@@ -755,9 +755,8 @@ public class DicomPix {
                         // // logger.debug("Successfully loaded and processed raw DICOM raster: {}x{}",
                         // width, height);
                     }
-                } catch (Exception e) {
-                    // // logger.warn("readRaster failed, falling back to read(): {}",
-                    // e.getMessage());
+                } catch (Throwable e) {
+                    // readRaster失敗時は read() へフォールバック
                     BufferedImage rawImg = reader.read(frameIndex, param);
                     if (rawImg != null) {
                         width = rawImg.getWidth();
@@ -827,9 +826,9 @@ public class DicomPix {
                 }
             }
 
-        } catch (Exception e) {
-            // // logger.error("Error loading DICOM image from {}: {}", path,
-            // e.getMessage(), e);
+        } catch (Throwable e) {
+            System.err.println("Error loading DICOM image from " + path + ": " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            e.printStackTrace();
             bufferedImage = null;
         }
     }

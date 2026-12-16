@@ -48,6 +48,10 @@ dependencies {
     implementation("org.dcm4che:dcm4che-imageio-rle:5.34.1")
     implementation("org.weasis.core:weasis-core-img:4.12.2")
     implementation("org.dcm4che:dcm4che-net:5.34.1")
+    // Pure Java ImageIO codecs (Java 8 fallback for JPEG / JPEG Lossless / JPEG2000)
+    implementation("com.twelvemonkeys.imageio:imageio-jpeg:3.10.1")
+    implementation("com.github.jai-imageio:jai-imageio-core:1.4.0")
+    implementation("com.github.jai-imageio:jai-imageio-jpeg2000:1.4.0")
     // JmDNS Bonjour service discovery
     implementation("org.jmdns:jmdns:3.6.1")
     // SwingX (TreeTable support for HOROS-like outline view)

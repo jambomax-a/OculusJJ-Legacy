@@ -4,11 +4,39 @@
 import argparse
 import os
 import stat
+import struct
 import tarfile
 import zipfile
 
 
 EXECUTABLE_EXTS = (".dylib", ".jnilib", ".so", ".sh")
+
+ICNS_PNG_TYPES = (
+    (b"icp4", "app_icon_16.png"),
+    (b"icp5", "app_icon_32.png"),
+    (b"icp6", "app_icon_64.png"),
+    (b"ic07", "app_icon_128.png"),
+    (b"ic08", "app_icon_256.png"),
+    (b"ic09", "app_icon_512.png"),
+)
+
+
+def build_icns(icons_dir: str, out_icns_path: str):
+    chunks = []
+    for icon_type, filename in ICNS_PNG_TYPES:
+        png_path = os.path.join(icons_dir, filename)
+        if not os.path.isfile(png_path):
+            continue
+        with open(png_path, "rb") as f:
+            data = f.read()
+        chunks.append(icon_type + struct.pack(">I", 8 + len(data)) + data)
+    if not chunks:
+        return
+    body = b"".join(chunks)
+    header = b"icns" + struct.pack(">I", 8 + len(body))
+    os.makedirs(os.path.dirname(out_icns_path), exist_ok=True)
+    with open(out_icns_path, "wb") as f:
+        f.write(header + body)
 
 
 def is_executable_app_file(rel_path: str) -> bool:
@@ -155,7 +183,11 @@ def main():
     parser.add_argument("--tar-gz", required=True)
     parser.add_argument("--zip", required=True)
     parser.add_argument("--jre-tar", default=None)
+    parser.add_argument("--icons-dir", default=None)
     args = parser.parse_args()
+    if args.icons_dir and os.path.isdir(args.icons_dir):
+        icns_path = os.path.join(args.app_dir, "Contents", "Resources", "OculusJJ.icns")
+        build_icns(args.icons_dir, icns_path)
     build_archives(args.app_dir, args.tar_gz, args.zip, args.jre_tar)
 
 

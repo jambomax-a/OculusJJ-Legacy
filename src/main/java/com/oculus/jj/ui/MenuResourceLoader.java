@@ -1,6 +1,13 @@
 package com.oculus.jj.ui;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.URL;
+import java.net.URLConnection;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.PropertyResourceBundle;
 import java.util.ResourceBundle;
 import java.util.MissingResourceException;
 import java.util.logging.Logger;
@@ -42,18 +49,47 @@ public class MenuResourceLoader {
         LOGGER.info("MenuResourceLoader initialized with locale: " + locale);
     }
 
+    private static final ResourceBundle.Control UTF8_CONTROL = new ResourceBundle.Control() {
+        @Override
+        public ResourceBundle newBundle(String baseName, Locale locale, String format, ClassLoader loader, boolean reload)
+                throws IllegalAccessException, InstantiationException, IOException {
+            String bundleName = toBundleName(baseName, locale);
+            String resourceName = toResourceName(bundleName, "properties");
+            InputStream stream = null;
+            if (reload) {
+                URL url = loader.getResource(resourceName);
+                if (url != null) {
+                    URLConnection connection = url.openConnection();
+                    if (connection != null) {
+                        connection.setUseCaches(false);
+                        stream = connection.getInputStream();
+                    }
+                }
+            } else {
+                stream = loader.getResourceAsStream(resourceName);
+            }
+            if (stream == null) {
+                return null;
+            }
+            try (InputStream is = stream;
+                 InputStreamReader reader = new InputStreamReader(is, StandardCharsets.UTF_8)) {
+                return new PropertyResourceBundle(reader);
+            }
+        }
+    };
+
     /**
      * リソースバンドルを読み込み
      */
     private static void loadBundle(Locale locale) {
         try {
-            currentBundle = ResourceBundle.getBundle(BUNDLE_BASE_NAME, locale);
+            currentBundle = ResourceBundle.getBundle(BUNDLE_BASE_NAME, locale, UTF8_CONTROL);
             LOGGER.fine("Loaded menu bundle for locale: " + locale);
         } catch (MissingResourceException e) {
             LOGGER.warning("Menu bundle not found for locale: " + locale + ", falling back to default");
             // デフォルト（英語）にフォールバック
             if (!locale.equals(Locale.ENGLISH)) {
-                currentBundle = ResourceBundle.getBundle(BUNDLE_BASE_NAME, Locale.ENGLISH);
+                currentBundle = ResourceBundle.getBundle(BUNDLE_BASE_NAME, Locale.ENGLISH, UTF8_CONTROL);
             } else {
                 throw new RuntimeException("Failed to load default menu bundle", e);
             }

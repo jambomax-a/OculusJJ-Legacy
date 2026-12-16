@@ -107,26 +107,36 @@ public final class AppIconManager {
      * OS のタスクバー / Dock にアプリアイコンを設定する（対応環境のみ）。
      */
     public static void applyTaskbarIcon() {
+        BufferedImage img = getAppIconImage();
+        if (img == null) {
+            return;
+        }
         try {
             Class<?> taskbarClass = Class.forName("java.awt.Taskbar");
             boolean supported = Boolean.TRUE.equals(taskbarClass.getMethod("isTaskbarSupported").invoke(null));
-            if (!supported) {
-                return;
-            }
-            Object taskbar = taskbarClass.getMethod("getTaskbar").invoke(null);
-            Class<?> featureClass = Class.forName("java.awt.Taskbar$Feature");
-            @SuppressWarnings("unchecked")
-            Object iconFeature = Enum.valueOf((Class<Enum>) featureClass, "ICON_IMAGE");
-            boolean iconSupported = Boolean.TRUE.equals(
-                    taskbarClass.getMethod("isSupported", featureClass).invoke(taskbar, iconFeature));
-            if (iconSupported) {
-                BufferedImage img = getAppIconImage();
-                if (img != null) {
+            if (supported) {
+                Object taskbar = taskbarClass.getMethod("getTaskbar").invoke(null);
+                Class<?> featureClass = Class.forName("java.awt.Taskbar$Feature");
+                @SuppressWarnings("unchecked")
+                Object iconFeature = Enum.valueOf((Class<Enum>) featureClass, "ICON_IMAGE");
+                boolean iconSupported = Boolean.TRUE.equals(
+                        taskbarClass.getMethod("isSupported", featureClass).invoke(taskbar, iconFeature));
+                if (iconSupported) {
                     taskbarClass.getMethod("setIconImage", Image.class).invoke(taskbar, img);
+                    return;
                 }
             }
         } catch (Throwable ignored) {
-            // Java 8 や非対応環境では無視
+            // Java 8 環境では com.apple.eawt.Application へフォールバック
+        }
+        try {
+            Class<?> appClass = Class.forName("com.apple.eawt.Application");
+            Object app = appClass.getMethod("getApplication").invoke(null);
+            if (app != null) {
+                appClass.getMethod("setDockIconImage", Image.class).invoke(app, img);
+            }
+        } catch (Throwable ignored) {
+            // 非 macOS や非対応環境では無視
         }
     }
 

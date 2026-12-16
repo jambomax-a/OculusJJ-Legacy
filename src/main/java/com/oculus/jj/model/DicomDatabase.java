@@ -2987,7 +2987,8 @@ public class DicomDatabase {
 
                     // HOROS-20240407準拠: NSInteger index = [studiesArrayStudyInstanceUID
                     // indexOfObject:[curDict objectForKey: @"studyID"]]; (1918行目)
-                    int index = studiesArrayStudyInstanceUID.indexOf(studyID);
+                    String lookupStudyID = studyID != null ? studyID : "noStudyID";
+                    int index = studiesArrayStudyInstanceUID.indexOf(lookupStudyID);
 
                     if (index >= 0) {
                         // HOROS-20240407準拠: 既存のStudyを検索（1922-1968行目）
@@ -4400,6 +4401,7 @@ public class DicomDatabase {
 
                         // HOROS-20240407準拠: for( ; i < [filesInput count] && twentySeconds > [NSDate
                         // timeIntervalSinceReferenceDate]; i++) (2633行目)
+                        java.util.Set<String> seenSopUids = new java.util.HashSet<>();
                         for (; i < sortedFiles.size() && System.currentTimeMillis() < fiveSeconds; i++) {
                             // HOROS-20240407準拠: if ([[NSThread currentThread] isCancelled]) break; (2635行目)
                             if (Thread.currentThread().isInterrupted()) {
@@ -4428,16 +4430,20 @@ public class DicomDatabase {
                             // HOROS-20240407準拠: NSString *srcPath = [filesInput objectAtIndex: i], *dstPath
                             // = nil; (2645行目)
                             String srcPath = sortedFiles.get(i);
+                            java.io.File srcFile = new java.io.File(srcPath);
+                            if (!srcFile.exists() || !srcFile.isFile()) {
+                                continue;
+                            }
+                            if (isAlreadyImportedDicomFile(srcFile, seenSopUids)) {
+                                continue;
+                            }
 
                             // HOROS-20240407準拠: if( copyFiles) (2647行目)
                             if (copyFiles) {
-                                java.io.File file = new java.io.File(srcPath);
-                                if (file.exists() && file.isFile()) {
-                                    try {
-                                        copiedFiles.add(copyImportedFile(srcPath));
-                                    } catch (Exception ex) {
-                                        logger.warn("Failed to copy imported file into database: {}", srcPath, ex);
-                                    }
+                                try {
+                                    copiedFiles.add(copyImportedFile(srcPath));
+                                } catch (Exception ex) {
+                                    logger.warn("Failed to copy imported file into database: {}", srcPath, ex);
                                 }
                             } else {
                                 // HOROS-20240407準拠: copyFiles=falseの場合 (2703-2730行目)
@@ -4663,6 +4669,77 @@ public class DicomDatabase {
         } catch (Exception e) {
             // エラーは無視するか、適切にログ出力を行う（コンソールへの直接出力は避ける）
         }
+    }
+
+    /**
+     * HOROS-20240407準拠: インポート時に同一SOPInstanceUIDが既にDBに存在する場合はスキップ
+     * （コピー複製や重複登録を防止）
+     */
+    boolean isAlreadyImportedDicomFile(java.io.File file, java.util.Set<String> seenSopUids) {
+        if (file == null || !file.isFile()) {
+            return false;
+        }
+        String sopUID = extractSOPInstanceUID(file);
+        if (sopUID != null && !sopUID.trim().isEmpty()) {
+            String trimmedSop = sopUID.trim();
+            if (seenSopUids != null && !seenSopUids.add(trimmedSop)) {
+                return true;
+            }
+            if (hasExistingImageWithSopUID(trimmedSop)) {
+                return true;
+            }
+            return false;
+        }
+        String absPath = file.getAbsolutePath();
+        synchronized (filePathToImageMap) {
+            if (filePathToImageMap.containsKey(absPath)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasExistingImageWithSopUID(String sopUID) {
+        if (sopUID == null || sopUID.trim().isEmpty()) {
+            return false;
+        }
+        if (sqliteConnection != null) {
+            String sql = "SELECT completePath FROM Image WHERE sopInstanceUID = ? LIMIT 1";
+            try (PreparedStatement pstmt = sqliteConnection.prepareStatement(sql)) {
+                pstmt.setString(1, sopUID);
+                try (ResultSet rs = pstmt.executeQuery()) {
+                    if (rs.next()) {
+                        String existingPath = rs.getString("completePath");
+                        if (existingPath != null && !existingPath.trim().isEmpty()
+                                && new java.io.File(existingPath).isFile()) {
+                            return true;
+                        }
+                    }
+                }
+            } catch (SQLException ignored) {
+            }
+        }
+        synchronized (studies) {
+            for (DicomStudy s : studies) {
+                if (s == null || s.getSeries() == null) {
+                    continue;
+                }
+                for (DicomSeries ser : s.getSeries()) {
+                    if (ser == null || ser.getImages() == null) {
+                        continue;
+                    }
+                    for (DicomImage img : ser.getImages()) {
+                        if (img != null && sopUID.equals(img.getSopInstanceUID())) {
+                            String p = img.completePath();
+                            if (p != null && new java.io.File(p).isFile()) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private String copyImportedFile(String sourcePath) throws java.io.IOException {
