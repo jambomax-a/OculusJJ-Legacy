@@ -174,14 +174,22 @@ if ($IncludeJRE) {
     Write-Host "[3/4] Skipping JRE bundling..." -ForegroundColor Gray
 }
 
-# 6. 配布用ZIPの作成
-Write-Host "[4/4] Creating distribution ZIP archive..." -ForegroundColor Yellow
+# 6. 配布用アーカイブの作成 (Unix実行権限・シンボリックリンクを保持)
+Write-Host "[4/4] Creating distribution archives with Unix permissions..." -ForegroundColor Yellow
 $ZipPath = Join-Path $OutputDir "OculusJJ-Legacy-macOS.zip"
+$TarPath = Join-Path $OutputDir "OculusJJ-Legacy-macOS.tar.gz"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+if (Test-Path $TarPath) { Remove-Item -Force $TarPath }
 
-# Macのパーミッションを保持できるように tar または Compress-Archive
-tar -czf (Join-Path $OutputDir "OculusJJ-Legacy-macOS.tar.gz") -C $OutputDir "OculusJJ-Legacy.app"
-Compress-Archive -Path $AppDir -DestinationPath $ZipPath -Force
+$ArchiveScript = Join-Path $RootDir "scripts\package_mac_archives.py"
+$PyArgs = @($ArchiveScript, "--app-dir", $AppDir, "--tar-gz", $TarPath, "--zip", $ZipPath)
+if ($IncludeJRE -and (Test-Path (Join-Path $OutputDir "temurin8_jre_mac.tar.gz"))) {
+    $PyArgs += @("--jre-tar", (Join-Path $OutputDir "temurin8_jre_mac.tar.gz"))
+}
+& python @PyArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to create macOS archives with Unix permissions (exit code $LASTEXITCODE)"
+}
 
 Write-Host "==========================================" -ForegroundColor Green
 Write-Host " Build Complete!                          " -ForegroundColor Green
