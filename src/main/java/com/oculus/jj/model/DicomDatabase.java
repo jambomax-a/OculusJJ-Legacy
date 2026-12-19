@@ -1997,18 +1997,110 @@ public class DicomDatabase {
         return tempDirPath();
     }
 
+    private static final int DEFAULT_FOLDER_SIZE_FOR_DB = 10000;
+    private final Object dataFileIndexLock = new Object();
+
     /**
-     * データファイルインデックスを計算
+     * Horos 準拠: DATABASE.noindex 配下の数値サブフォルダ（10000, 20000, ...）から最大ファイル番号を算出
+     * HOROS-20240407準拠: -[DicomDatabase computeDataFileIndex]
      */
     public int computeDataFileIndex() {
-        return ++dataFileIndex;
+        java.nio.file.Path dataDir = java.nio.file.Paths.get(dataDirPath());
+        int maxFolder = 0;
+        if (java.nio.file.Files.isDirectory(dataDir)) {
+            try (java.util.stream.Stream<java.nio.file.Path> entries = java.nio.file.Files.list(dataDir)) {
+                for (java.nio.file.Path entry : entries.collect(java.util.stream.Collectors.toList())) {
+                    if (!java.nio.file.Files.isDirectory(entry)) {
+                        continue;
+                    }
+                    String name = entry.getFileName().toString();
+                    try {
+                        int folderVal = Integer.parseInt(name);
+                        if (folderVal > 0 && folderVal % DEFAULT_FOLDER_SIZE_FOR_DB == 0 && folderVal > maxFolder) {
+                            maxFolder = folderVal;
+                        }
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            } catch (java.io.IOException ex) {
+                logger.debug("Failed to scan data directory for index", ex);
+            }
+        }
+
+        int maxFileNum = maxFolder >= DEFAULT_FOLDER_SIZE_FOR_DB ? maxFolder - DEFAULT_FOLDER_SIZE_FOR_DB : 0;
+        if (maxFolder > 0) {
+            java.nio.file.Path subDir = dataDir.resolve(String.valueOf(maxFolder));
+            if (java.nio.file.Files.isDirectory(subDir)) {
+                try (java.util.stream.Stream<java.nio.file.Path> files = java.nio.file.Files.list(subDir)) {
+                    for (java.nio.file.Path f : files.collect(java.util.stream.Collectors.toList())) {
+                        if (!java.nio.file.Files.isRegularFile(f)) {
+                            continue;
+                        }
+                        String fileName = f.getFileName().toString();
+                        int dot = fileName.lastIndexOf('.');
+                        String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+                        try {
+                            int fileNum = Integer.parseInt(stem);
+                            if (fileNum > maxFileNum) {
+                                maxFileNum = fileNum;
+                            }
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                } catch (java.io.IOException ex) {
+                    logger.debug("Failed to scan subfolder for index: {}", subDir, ex);
+                }
+            }
+        }
+        dataFileIndex = maxFileNum;
+        return dataFileIndex;
     }
 
     /**
-     * 新しいデータファイルの一意パスを取得
+     * Horos 準拠: DATABASE.noindex/<10000単位>/<連番>.<ext> のユニークパスを発行する
+     * HOROS-20240407準拠: -[DicomDatabase uniquePathForNewDataFileWithExtension:]
      */
     public String uniquePathForNewDataFileWithExtension(String ext) {
-        return dataDirPath() + File.separator + "file_" + computeDataFileIndex() + "." + ext;
+        String normalizedExt = ext != null ? ext.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        if (normalizedExt.startsWith(".")) {
+            normalizedExt = normalizedExt.substring(1);
+        }
+        if (normalizedExt.length() < 3 || normalizedExt.length() > 4) {
+            normalizedExt = "dcm";
+        }
+        synchronized (dataFileIndexLock) {
+            java.nio.file.Path dataDir = java.nio.file.Paths.get(dataDirPath());
+            try {
+                java.nio.file.Files.createDirectories(dataDir);
+            } catch (java.io.IOException ex) {
+                throw new java.io.UncheckedIOException("Failed to create database data directory: " + dataDir, ex);
+            }
+            if (dataFileIndex <= 0) {
+                computeDataFileIndex();
+            }
+            dataFileIndex++;
+            int index = dataFileIndex;
+            boolean firstExists = true;
+            while (true) {
+                long subFolderInt = (long) DEFAULT_FOLDER_SIZE_FOR_DB * (index / DEFAULT_FOLDER_SIZE_FOR_DB + 1);
+                java.nio.file.Path subDir = dataDir.resolve(String.valueOf(subFolderInt));
+                try {
+                    java.nio.file.Files.createDirectories(subDir);
+                } catch (java.io.IOException ex) {
+                    throw new java.io.UncheckedIOException("Failed to create database subfolder: " + subDir, ex);
+                }
+                java.nio.file.Path candidate = subDir.resolve(index + "." + normalizedExt);
+                if (!java.nio.file.Files.exists(candidate)) {
+                    return candidate.toString();
+                }
+                if (firstExists) {
+                    firstExists = false;
+                    computeDataFileIndex();
+                }
+                dataFileIndex++;
+                index = dataFileIndex;
+            }
+        }
     }
 
     // ========== アルバム関連メソッド ==========
@@ -4149,6 +4241,7 @@ public class DicomDatabase {
         }
 
         List<String> paths = new ArrayList<>();
+        java.util.Set<String> batchSeenKeys = new java.util.HashSet<>();
         String dataDir = getDataDirPath();
         File dataDirFile = new File(dataDir);
         if (!dataDirFile.exists()) {
@@ -4157,30 +4250,30 @@ public class DicomDatabase {
 
         for (File f : files) {
             if (f.isFile() && !f.getName().startsWith(".") && !f.getName().contains(".part-")) {
-                // HOROS-20240407準拠: インポートファイルをデータベースフォルダに移動
-
-                String originalName = f.getName();
-
-                // UIDベースの名前には拡張子がないため、.dcm を付与（DicomStoreSCP準拠）
-
-                String originalLower = originalName.toLowerCase();
-                String destName;
-                if (originalLower.endsWith(".dcm") || originalLower.endsWith(".ima")) {
-                    destName = originalName;
-                } else {
-                    // DICOM UIDの末尾 (.1, .2 等) を削ると同一シリーズ内の別画像が衝突するため、そのまま .dcm を付与する
-                    destName = originalName + ".dcm";
+                // インポート前の重複チェック（重複ファイルは連番ファイルを作らずスキップ）
+                if (isDuplicateForImport(f, batchSeenKeys)) {
+                    sessionDuplicatesSkipped.incrementAndGet();
+                    try {
+                        java.nio.file.Files.deleteIfExists(f.toPath());
+                    } catch (Exception ignored) {
+                    }
+                    continue;
                 }
 
-                File destFile = new File(dataDir, destName);
+                // HOROS-20240407準拠: DATABASE.noindex/<10000単位>/<連番>.<ext> へ移動
+                String originalName = f.getName();
+                String originalLower = originalName.toLowerCase(java.util.Locale.ROOT);
+                String ext = "dcm";
+                if (originalLower.endsWith(".ima")) {
+                    ext = "ima";
+                }
+                File destFile = new File(uniquePathForNewDataFileWithExtension(ext));
 
                 try {
                     java.nio.file.Files.move(f.toPath(), destFile.toPath(),
                             java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                     paths.add(destFile.getAbsolutePath());
                 } catch (Exception e) {
-
-                    // f.getAbsolutePath(), e);
                     // 移動に失敗した場合は元のパスで試行
                     paths.add(f.getAbsolutePath());
                 }
@@ -4813,33 +4906,13 @@ public class DicomDatabase {
         java.nio.file.Path databaseRoot = java.nio.file.Paths.get(dataDirPath()).toAbsolutePath().normalize();
         if (source.startsWith(databaseRoot)) return source.toString();
 
-        String parent = source.getParent() == null ? "root" : source.getParent().toString();
-        byte[] digest;
-        try {
-            digest = java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(parent.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        } catch (java.security.NoSuchAlgorithmException e) {
-            throw new java.io.IOException("SHA-256 is unavailable", e);
-        }
-        StringBuilder folderKey = new StringBuilder();
-        for (int i = 0; i < 8; i++) folderKey.append(String.format(java.util.Locale.ROOT, "%02x", digest[i]));
-        java.nio.file.Path destinationDirectory = databaseRoot.resolve("Imported").resolve(folderKey.toString());
-        java.nio.file.Files.createDirectories(destinationDirectory);
-
         String fileName = source.getFileName().toString();
-        String stem = fileName;
-        String extension = "";
+        String extension = "dcm";
         int dot = fileName.lastIndexOf('.');
-        if (dot > 0) {
-            stem = fileName.substring(0, dot);
-            extension = fileName.substring(dot);
+        if (dot > 0 && dot < fileName.length() - 1) {
+            extension = fileName.substring(dot + 1);
         }
-        java.nio.file.Path destination = destinationDirectory.resolve(fileName);
-        int suffix = 1;
-        while (java.nio.file.Files.exists(destination)) {
-            if (java.nio.file.Files.isSameFile(source, destination)) return destination.toString();
-            destination = destinationDirectory.resolve(stem + "-" + suffix++ + extension);
-        }
+        java.nio.file.Path destination = java.nio.file.Paths.get(uniquePathForNewDataFileWithExtension(extension));
         java.nio.file.Files.copy(source, destination, java.nio.file.StandardCopyOption.COPY_ATTRIBUTES);
         return destination.toString();
     }
