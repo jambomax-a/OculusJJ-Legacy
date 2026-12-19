@@ -49,6 +49,13 @@ public class ViewerController extends JFrame {
     // HOROS-20240407準拠: サムネイル生成用の制限されたスレッドプール
     private static final ExecutorService thumbnailLoader = Executors.newFixedThreadPool(2);
 
+    // サムネイルマトリックス構築専用スレッド（CT全スライス先読みのbackgroundLoaderと分離）
+    private static final ExecutorService matrixBuilderExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "OculusJJ-MatrixBuilder");
+        t.setDaemon(true);
+        return t;
+    });
+
     static {
         // Global key interceptor for Horos shortcuts (H, V, Tab, Arrows, etc.)
         java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager()
@@ -254,8 +261,10 @@ public class ViewerController extends JFrame {
     // HOROS-20240407準拠: 折りたたまれたスタディの管理
     private final java.util.Set<com.oculus.jj.model.DicomStudy> collapsedStudies = new java.util.HashSet<>();
 
-    // マトリックス構築中フラグ
-    private boolean isBuildingMatrix = false;
+    // マトリックス構築済みフラグ・世代番号（古い構築結果を破棄し、フォーカス切替時の再構築を抑止）
+    private volatile boolean matrixPreviewBuilt = false;
+    private volatile String matrixStudyUID = null;
+    private final java.util.concurrent.atomic.AtomicLong matrixBuildGeneration = new java.util.concurrent.atomic.AtomicLong(0);
 
     /**
      * スタディが折りたたまれているか確認
@@ -407,6 +416,7 @@ public class ViewerController extends JFrame {
                 }
 
                 displayedViewers.remove(ViewerController.this);
+                refreshAllViewerMatrixHighlights();
 
                 // HOROS-20240407準拠: タイル配置を再計算
                 java.util.prefs.Preferences prefs = java.util.prefs.Preferences
@@ -469,6 +479,7 @@ public class ViewerController extends JFrame {
         // HOROS-20240407準拠: ViewerController.m 3460行目 - windowDidBecomeMain:
         // ウィンドウがメインになったときの処理を呼び出す
         windowDidBecomeMain();
+        refreshAllViewerMatrixHighlights();
 
         if (imageView != null) {
             imageView.setFrontMost(true);
@@ -996,6 +1007,7 @@ public class ViewerController extends JFrame {
         if (series == null) {
             return;
         }
+        String previousStudyUID = matrixStudyUID;
         this.currentSeries = series;
 
         BrowserController browser = BrowserController.currentBrowser();
@@ -1067,8 +1079,14 @@ public class ViewerController extends JFrame {
             }
         });
 
-        // HOROS-20240407準拠: サムネイルを更新 (選択ハイライト等の反映のため)
-        buildMatrixPreview();
+        // HOROS-20240407準拠: サムネイルを更新 (同一Studyで構築済みならハイライトのみ軽量更新)
+        String newStudyUID = (series.getStudy() != null) ? series.getStudy().getStudyInstanceUID() : null;
+        if (matrixPreviewBuilt && newStudyUID != null && newStudyUID.equals(previousStudyUID)) {
+            refreshAllViewerMatrixHighlights();
+        } else {
+            buildMatrixPreview();
+            refreshAllViewerMatrixHighlights();
+        }
 
         // HOROS-20240407準拠: サムネイルパネルの選択状態を更新
         ThumbnailsListPanel panel = ThumbnailsListPanel.getInstanceForScreenIndex(0);
@@ -1222,8 +1240,12 @@ public class ViewerController extends JFrame {
         boolean useFloatingThumbnails = prefs.getBoolean("UseFloatingThumbnailsList", true);
 
         if (useFloatingThumbnails) {
-            // HOROS-20240407準拠: サムネイルを構築
-            buildMatrixPreview();
+            // HOROS-20240407準拠: 構築済みなら再構築せずハイライトのみ軽量更新
+            if (!matrixPreviewBuilt) {
+                buildMatrixPreview();
+            } else {
+                refreshMatrixHighlights();
+            }
 
             // 画面に対応するThumbnailsListPanelを取得
             ThumbnailsListPanel panel = ThumbnailsListPanel.getInstanceForScreenIndex(0);
@@ -1263,11 +1285,6 @@ public class ViewerController extends JFrame {
      * HOROS-20240407準拠: ViewerController.m 4903行目 - buildMatrixPreview:
      */
     public void buildMatrixPreview() {
-        if (isBuildingMatrix) {
-            return;
-        }
-        isBuildingMatrix = true;
-
         // 現在のシリーズを保持
         final com.oculus.jj.model.DicomSeries referenceSeries;
         if (currentSeries == null) {
@@ -1281,24 +1298,34 @@ public class ViewerController extends JFrame {
         }
 
         if (referenceSeries == null) {
-            isBuildingMatrix = false;
             return;
         }
 
-        backgroundLoader.submit(() -> {
+        final long gen = matrixBuildGeneration.incrementAndGet();
+        final java.util.List<java.util.List<com.oculus.jj.model.DicomImage>> fileListSnapshot = new java.util.ArrayList<>();
+        synchronized (fileList) {
+            for (java.util.List<com.oculus.jj.model.DicomImage> list : fileList) {
+                if (list != null) {
+                    fileListSnapshot.add(new java.util.ArrayList<>(list));
+                }
+            }
+        }
+
+        matrixBuilderExecutor.submit(() -> {
+            if (gen != matrixBuildGeneration.get()) {
+                return;
+            }
             try {
                 com.oculus.jj.model.DicomDatabase db = com.oculus.jj.model.DicomDatabase.defaultDatabase();
                 java.util.Set<String> patientUIDs = new java.util.HashSet<>();
-                synchronized (fileList) {
-                    for (java.util.List<com.oculus.jj.model.DicomImage> list : fileList) {
-                        if (list != null && !list.isEmpty()) {
-                            com.oculus.jj.model.DicomImage firstImg = list.get(0);
-                            if (firstImg != null && firstImg.getSeries() != null
-                                    && firstImg.getSeries().getStudy() != null) {
-                                String uid = firstImg.getSeries().getStudy().getPatientUID();
-                                if (uid != null)
-                                    patientUIDs.add(uid);
-                            }
+                for (java.util.List<com.oculus.jj.model.DicomImage> list : fileListSnapshot) {
+                    if (!list.isEmpty()) {
+                        com.oculus.jj.model.DicomImage firstImg = list.get(0);
+                        if (firstImg != null && firstImg.getSeries() != null
+                                && firstImg.getSeries().getStudy() != null) {
+                            String uid = firstImg.getSeries().getStudy().getPatientUID();
+                            if (uid != null)
+                                patientUIDs.add(uid);
                         }
                     }
                 }
@@ -1324,26 +1351,135 @@ public class ViewerController extends JFrame {
                 });
 
                 for (com.oculus.jj.model.DicomStudy study : allStudiesList) {
+                    if (gen != matrixBuildGeneration.get()) {
+                        return;
+                    }
                     db.loadSeriesForStudyIfNeeded(study);
                 }
 
+                if (gen != matrixBuildGeneration.get()) {
+                    return;
+                }
                 SwingUtilities.invokeLater(() -> {
-                    try {
-                        updateMatrixUI(allStudiesList, referenceSeries);
-                    } finally {
-                        isBuildingMatrix = false;
+                    if (gen != matrixBuildGeneration.get()) {
+                        return;
                     }
+                    updateMatrixUI(allStudiesList, referenceSeries, gen);
                 });
             } catch (Exception e) {
                 e.printStackTrace();
-                isBuildingMatrix = false;
             }
         });
     }
 
+    /**
+     * すべての表示中ビューワーのサムネイルハイライトを軽量同期する
+     */
+    public static void refreshAllViewerMatrixHighlights() {
+        List<ViewerController> viewers;
+        synchronized (displayedViewers) {
+            viewers = new ArrayList<>(displayedViewers);
+        }
+        for (ViewerController v : viewers) {
+            if (v != null && v.matrixPreviewBuilt) {
+                v.refreshMatrixHighlights();
+            }
+        }
+    }
+
+    /**
+     * サムネイル一覧を再構築せずにハイライト色のみ軽量更新する
+     */
+    public void refreshMatrixHighlights() {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(this::refreshMatrixHighlights);
+            return;
+        }
+        if (previewMatrix == null) {
+            return;
+        }
+        com.oculus.jj.model.DicomSeries activeSeries = this.currentSeries;
+        if (activeSeries == null && !fileList.isEmpty() && !fileList.get(0).isEmpty()) {
+            activeSeries = fileList.get(0).get(0).getSeries();
+        }
+        String activeStudyUID = (activeSeries != null && activeSeries.getStudy() != null)
+                ? activeSeries.getStudy().getStudyInstanceUID() : null;
+        String activeSeriesUID = (activeSeries != null) ? activeSeries.getSeriesInstanceUID() : null;
+
+        java.util.Set<String> openInOtherViewers = new java.util.HashSet<>();
+        synchronized (displayedViewers) {
+            for (ViewerController v : displayedViewers) {
+                if (v != this && v.currentSeries != null && v.currentSeries.getSeriesInstanceUID() != null) {
+                    openInOtherViewers.add(v.currentSeries.getSeriesInstanceUID());
+                }
+            }
+        }
+
+        for (Component comp : previewMatrix.getComponents()) {
+            if (!(comp instanceof ThumbnailButton)) {
+                continue;
+            }
+            ThumbnailButton button = (ThumbnailButton) comp;
+            Object rep = button.getRepresentedObject();
+            if (rep instanceof com.oculus.jj.model.DicomStudy) {
+                com.oculus.jj.model.DicomStudy st = (com.oculus.jj.model.DicomStudy) rep;
+                button.setHighlightColor(null);
+                if (activeStudyUID != null && activeStudyUID.equals(st.getStudyInstanceUID())) {
+                    button.setBackground(new Color(230, 230, 230));
+                } else {
+                    button.setBackground(ThumbnailButton.DIFFERENT_STUDY_COLOR);
+                }
+            } else if (rep instanceof com.oculus.jj.model.DicomSeries) {
+                com.oculus.jj.model.DicomSeries ser = (com.oculus.jj.model.DicomSeries) rep;
+                String serUID = ser.getSeriesInstanceUID();
+                String serStudyUID = (ser.getStudy() != null) ? ser.getStudy().getStudyInstanceUID() : null;
+                if (activeSeriesUID != null && activeSeriesUID.equals(serUID)) {
+                    button.setHighlightColor(ThumbnailButton.SELECTED_ITEM_COLOR);
+                } else if (serUID != null && openInOtherViewers.contains(serUID)) {
+                    button.setHighlightColor(ThumbnailButton.OPEN_ITEM_COLOR);
+                } else {
+                    button.setHighlightColor(null);
+                    if (activeStudyUID != null && activeStudyUID.equals(serStudyUID)) {
+                        button.setBackground(new Color(230, 230, 230));
+                    } else {
+                        button.setBackground(ThumbnailButton.DIFFERENT_STUDY_COLOR);
+                    }
+                }
+            }
+        }
+        previewMatrix.repaint();
+    }
+
+    private static byte[] encodeThumbnailAsJpeg(java.awt.image.BufferedImage source) {
+        if (source == null) {
+            return null;
+        }
+        try {
+            java.awt.image.BufferedImage rgb = source;
+            if (source.getType() != java.awt.image.BufferedImage.TYPE_INT_RGB) {
+                rgb = new java.awt.image.BufferedImage(
+                        source.getWidth(), source.getHeight(), java.awt.image.BufferedImage.TYPE_INT_RGB);
+                java.awt.Graphics2D g2 = rgb.createGraphics();
+                g2.drawImage(source, 0, 0, null);
+                g2.dispose();
+            }
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+            if (javax.imageio.ImageIO.write(rgb, "jpg", baos)) {
+                return baos.toByteArray();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
     private void updateMatrixUI(java.util.List<com.oculus.jj.model.DicomStudy> allStudies,
-            com.oculus.jj.model.DicomSeries referenceSeries) {
+            com.oculus.jj.model.DicomSeries referenceSeries, long gen) {
+        if (gen != matrixBuildGeneration.get()) {
+            return;
+        }
         previewMatrix.removeAll();
+        matrixStudyUID = (referenceSeries.getStudy() != null)
+                ? referenceSeries.getStudy().getStudyInstanceUID() : null;
 
         boolean multiplePatients = false;
         if (!allStudies.isEmpty()) {
@@ -1399,12 +1535,6 @@ public class ViewerController extends JFrame {
 
             studyButton.setText(studyInfo.toString());
 
-            if (study.getStudyInstanceUID().equals(referenceSeries.getStudy().getStudyInstanceUID())) {
-                studyButton.setBackground(new Color(230, 230, 230));
-            } else {
-                studyButton.setBackground(ThumbnailButton.DIFFERENT_STUDY_COLOR);
-            }
-
             previewMatrix.add(studyButton);
 
             if (!collapsedStudies.contains(study)) {
@@ -1438,18 +1568,44 @@ public class ViewerController extends JFrame {
                                 final ThumbnailButton btn = button;
                                 final com.oculus.jj.model.DicomSeries finalSeries = series;
                                 thumbnailLoader.submit(() -> {
+                                    if (gen != matrixBuildGeneration.get()) {
+                                        return;
+                                    }
                                     try {
+                                        byte[] existing = finalSeries.getThumbnail();
+                                        if (existing != null && existing.length > 0) {
+                                            SwingUtilities.invokeLater(() -> {
+                                                if (gen == matrixBuildGeneration.get()) {
+                                                    btn.setIcon(new ImageIcon(existing));
+                                                    btn.repaint();
+                                                }
+                                            });
+                                            return;
+                                        }
                                         db.loadImagesForSeriesIfNeeded(finalSeries);
                                         java.util.Set<com.oculus.jj.model.DicomImage> images = finalSeries
                                                 .getImages();
                                         if (images != null && !images.isEmpty()) {
-                                            com.oculus.jj.model.DicomPix pix = new com.oculus.jj.model.DicomPix(
-                                                    images.iterator().next());
+                                            java.util.List<com.oculus.jj.model.DicomImage> sortedImgs = new java.util.ArrayList<>(images);
+                                            sortedImgs.sort((a, b) -> {
+                                                int ia = a.getInstanceNumber() != null ? a.getInstanceNumber() : 0;
+                                                int ib = b.getInstanceNumber() != null ? b.getInstanceNumber() : 0;
+                                                return Integer.compare(ia, ib);
+                                            });
+                                            com.oculus.jj.model.DicomImage repImg = sortedImgs.get(sortedImgs.size() / 2);
+                                            com.oculus.jj.model.DicomPix pix = new com.oculus.jj.model.DicomPix(repImg);
                                             java.awt.image.BufferedImage thumb = pix.generateThumbnail(100, 120);
                                             if (thumb != null) {
+                                                byte[] jpegBytes = encodeThumbnailAsJpeg(thumb);
+                                                if (jpegBytes != null && jpegBytes.length > 0) {
+                                                    finalSeries.setThumbnail(jpegBytes);
+                                                    db.updateSeriesThumbnail(finalSeries.getSeriesInstanceUID(), jpegBytes);
+                                                }
                                                 SwingUtilities.invokeLater(() -> {
-                                                    btn.setIcon(new ImageIcon(thumb));
-                                                    btn.repaint();
+                                                    if (gen == matrixBuildGeneration.get()) {
+                                                        btn.setIcon(new ImageIcon(thumb));
+                                                        btn.repaint();
+                                                    }
                                                 });
                                             }
                                         }
@@ -1473,31 +1629,8 @@ public class ViewerController extends JFrame {
 
                         button.setText(seriesInfo.toString());
 
-                        if (series.getStudy().getStudyInstanceUID()
-                                .equals(referenceSeries.getStudy().getStudyInstanceUID())) {
-                            button.setBackground(new Color(230, 230, 230));
-                        } else {
-                            button.setBackground(ThumbnailButton.DIFFERENT_STUDY_COLOR);
-                        }
-
                         if (series.getSeriesInstanceUID().equals(referenceSeries.getSeriesInstanceUID())) {
-                            button.setBackground(ThumbnailButton.SELECTED_ITEM_COLOR);
                             targetButton = button;
-                        } else {
-                            boolean isOpenInOtherViewer = false;
-                            synchronized (displayedViewers) {
-                                for (ViewerController v : displayedViewers) {
-                                    if (v != ViewerController.this && v.currentSeries != null
-                                            && v.currentSeries.getSeriesInstanceUID()
-                                                    .equals(series.getSeriesInstanceUID())) {
-                                        isOpenInOtherViewer = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (isOpenInOtherViewer) {
-                                button.setBackground(ThumbnailButton.OPEN_ITEM_COLOR);
-                            }
                         }
 
                         previewMatrix.add(button);
@@ -1520,6 +1653,8 @@ public class ViewerController extends JFrame {
             previewMatrix.add(limitLabel);
         }
 
+        matrixPreviewBuilt = true;
+        refreshMatrixHighlights();
         previewMatrix.revalidate();
         previewMatrix.repaint();
 

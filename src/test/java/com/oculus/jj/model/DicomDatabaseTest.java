@@ -1,5 +1,6 @@
 package com.oculus.jj.model;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -11,6 +12,7 @@ import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.dcm4che3.data.Attributes;
@@ -155,6 +157,38 @@ class DicomDatabaseTest {
             assertFalse(Files.exists(incomingDup));
             assertFalse(Files.exists(dbDir.resolve("DATABASE.noindex").resolve("10000").resolve("2.dcm")));
         } finally {
+            db.close();
+        }
+    }
+
+    @Test
+    void seriesThumbnailPersistsAcrossReload(@TempDir Path tempDir) throws Exception {
+        Path dbDir = tempDir.resolve("db_thumb");
+        Files.createDirectories(dbDir);
+        DicomDatabase db = DicomDatabase.databaseAtPath(dbDir.toString());
+        DicomDatabase reloaded = null;
+        try {
+            Path dcm = tempDir.resolve("thumb_sample.dcm");
+            String studyUid = "1.2.840.10008.1.2.3.500";
+            String seriesUid = "1.2.840.10008.1.2.3.501";
+            String sopUid = "1.2.840.10008.1.2.3.502";
+            writeMinimalDicom(dcm, studyUid, seriesUid, sopUid);
+            db.addFilesAtPaths(Collections.singletonList(dcm.toString()), false, true, false, false, true, true);
+
+            byte[] sampleThumbnail = new byte[] { (byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x01, 0x02, 0x03 };
+            assertTrue(db.updateSeriesThumbnail(seriesUid, sampleThumbnail));
+
+            // 別インスタンスで再読み込みしても thumbnail が保持されていること
+            reloaded = DicomDatabase.databaseAtPath(dbDir.toString());
+            List<DicomStudy> studies = reloaded.getStudies();
+            assertEquals(1, studies.size());
+            reloaded.loadSeriesForStudyIfNeeded(studies.get(0));
+            DicomSeries reloadedSeries = studies.get(0).getSeriesByUID(seriesUid);
+            assertArrayEquals(sampleThumbnail, reloadedSeries.getThumbnail());
+        } finally {
+            if (reloaded != null) {
+                reloaded.close();
+            }
             db.close();
         }
     }

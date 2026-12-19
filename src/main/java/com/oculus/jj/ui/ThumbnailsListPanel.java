@@ -255,18 +255,18 @@ public class ThumbnailsListPanel extends JFrame {
         this.viewer = v;
 
         // HOROS-20240407準拠: ThumbnailsListPanel.m 268-290行目
-        // 同じthumbnailsViewの場合でも、viewerが変更されている可能性があるため、
-        // 常に内部状態を更新し、ウィンドウの順序のみ調整
+        // 同じthumbnailsViewの場合はremoveAll/revalidate/toFrontの嵐を避けて早期リターン
         if (thumbnailsView == tb) {
-            this.viewer = v;
-            if (tb != null && v != null && v.isVisible()) {
-                toFront();
-            }
-            if (tb == null && isVisible()) {
+            if (tb != null) {
+                if (!isVisible()) {
+                    applicationDidChangeScreenParameters();
+                    setVisible(true);
+                }
+                repaint();
+            } else if (isVisible()) {
                 setVisible(false);
             }
-            // 早期リターンを削除し、常に最新のコンポーネント状態を確認するようにする
-            // return;
+            return;
         }
 
         this.thumbnailsView = tb;
