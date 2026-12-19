@@ -39,6 +39,7 @@ Inspired by and ported from the architecture of **[Horos](https://horosproject.o
 - **PACS & DICOM Networking**:
   - Built-in local SQLite database with Study/Series/Image hierarchy.
   - DICOM C-ECHO, C-FIND, C-MOVE, and C-STORE SCP/SCU integration.
+  - DICOMweb client & built-in server support (QIDO-RS, WADO-RS, STOW-RS, and WADO-URI) with HTTPS, Basic, and Bearer authentication.
 - **AI-Assisted Veterinary Imaging (Experimental)**:
   - Extensible architecture for integrating AI inference models (automated organ/lesion segmentation and diagnostic assistance for companion animals).
 - **Internationalization (i18n)**: English and Japanese UI support.
@@ -75,6 +76,21 @@ cd OculusJJ
 ./gradlew run          # macOS / Linux
 .\gradlew.bat run      # Windows
 ```
+
+## Feedback, Bug Reports & Discussions
+
+If you encounter any bugs, unexpected behavior, or have questions and feature ideas, please let us know on GitHub:
+
+- **Bug Reports & Feature Requests**: [GitHub Issues](https://github.com/jambomax-a/OculusJJ/issues)
+- **Questions, Usage Tips & General Feedback**: [GitHub Discussions](https://github.com/jambomax-a/OculusJJ/discussions)
+
+When reporting an issue, sharing the following details helps us investigate faster:
+- OS and Java version (e.g., Windows 11 / macOS / Ubuntu, JDK 21)
+- Steps to reproduce the issue
+- Error messages, stack traces, or console logs
+- Modality / DICOM transfer syntax (if applicable)
+
+> **Privacy Notice:** Please make sure to **remove or anonymize any patient/owner personal information** before attaching screenshots, logs, or sample DICOM files.
 
 ## Credits & Acknowledgments (Horos / OsiriX)
 
@@ -124,6 +140,7 @@ macOS向けの定番オープンソース医用画像ビューワーである **
 - **PACS通信・ローカルDB管理**:
   - SQLiteベースのローカルStudy/Series/Image階層管理。
   - DICOM通信機能（C-ECHO / C-FIND / C-MOVE / C-STORE SCP・SCU）。
+  - DICOMweb クライアント＆内蔵サーバー対応（QIDO-RS / WADO-RS / STOW-RS / WADO-URI、HTTPS・Basic認証・Bearer Token認証対応）。
 - **AI画像解析連携（拡張機能）**:
   - 伴侶動物（犬・猫等）の臓器・病変セグメンテーションや画像診断支援を行うAI推論モデルを統合するための拡張機能。
 - **多言語対応 (i18n)**: 日本語・英語UIの切り替えに対応。
@@ -165,6 +182,21 @@ cd OculusJJ
 ## 関連プロジェクト・ドキュメント
 
 - **開発ドキュメント**: アーキテクチャや移植ステータスの詳細は [PORT_STATUS.md](PORT_STATUS.md) および `docs/` ディレクトリを参照してください。
+
+## 不具合報告・ご質問・ご要望（Issues & Discussions）
+
+動作の不具合、気になる点、機能のご要望や運用に関するご相談などがありましたら、GitHub の以下窓口へお気軽にお寄せください。
+
+- **不具合報告・機能要望**: [GitHub Issues](https://github.com/jambomax-a/OculusJJ/issues)
+- **質問・使い方・アイデアの相談**: [GitHub Discussions](https://github.com/jambomax-a/OculusJJ/discussions)
+
+不具合をご報告いただく際は、わかる範囲で以下の情報を添えていただけると原因調査がスムーズになります。
+- ご利用の OS・Java バージョン（例: Windows 11 / macOS / Linux, JDK 21）
+- 不具合が発生するまでの操作手順
+- 表示されたエラーメッセージやログ内容
+- 対象のモダリティや DICOM 転送構文（わかる場合）
+
+> **個人情報保護のお願い:** スクリーンショット・ログ・サンプル DICOM データなどを添付される場合は、必ず**飼い主様や患畜の個人情報・施設名等を匿名化（削除）**したうえでご投稿ください。
 
 
 ## クレジット・謝辞（Horos / OsiriX およびライセンス表記）

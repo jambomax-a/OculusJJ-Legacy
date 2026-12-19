@@ -79,7 +79,7 @@ public class AboutDialog extends JDialog {
         JButton closeBtn = new JButton(LanguageManager.get("about.close", "Close"));
         
         websiteBtn.addActionListener(e -> {
-            try { Desktop.getDesktop().browse(new URI("https://github.com/oculusjj")); } catch(Exception ex) {}
+            try { Desktop.getDesktop().browse(new URI("https://github.com/jambomax-a/OculusJJ")); } catch(Exception ex) {}
         });
         licenseBtn.addActionListener(e -> {
             try { Desktop.getDesktop().browse(new URI("https://www.gnu.org/licenses/lgpl-3.0.en.html")); } catch(Exception ex) {}

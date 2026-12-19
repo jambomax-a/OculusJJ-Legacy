@@ -1,12 +1,16 @@
 package com.oculus.jj.model;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import org.dcm4che3.data.Attributes;
 import org.dcm4che3.data.Tag;
@@ -18,9 +22,6 @@ import org.junit.jupiter.api.io.TempDir;
 
 class DicomDatabaseTest {
 
-    @TempDir
-    Path tempDir;
-
     @Test
     void routingValueMatcherSupportsCaseInsensitiveExactAndWildcardRules() {
         assertTrue(DicomDatabase.routingValueMatches("CT", "ct"));
@@ -31,33 +32,103 @@ class DicomDatabaseTest {
     }
 
     @Test
-    void duplicateImportCheckSkipsSecondCopyOfSameSopInstanceUid() throws Exception {
-        Path dbRoot = Files.createDirectories(tempDir.resolve("db"));
-        DicomDatabase db = DicomDatabase.databaseAtPath(dbRoot.toString());
+    void importSkipsDuplicateSopInstanceUidAndDoesNotDuplicateDatabaseRows(@TempDir Path tempDir) throws Exception {
+        Path dbDir = tempDir.resolve("db");
+        Files.createDirectories(dbDir);
+        DicomDatabase db = DicomDatabase.databaseAtPath(dbDir.toString());
         try {
-            Path srcDcm = tempDir.resolve("sample.dcm");
-            Attributes ds = new Attributes();
-            ds.setString(Tag.SOPClassUID, VR.UI, UID.SecondaryCaptureImageStorage);
-            ds.setString(Tag.SOPInstanceUID, VR.UI, "1.2.840.99999.1.1");
-            ds.setString(Tag.StudyInstanceUID, VR.UI, "1.2.840.99999.1");
-            ds.setString(Tag.SeriesInstanceUID, VR.UI, "1.2.840.99999.1.0");
-            ds.setString(Tag.PatientName, VR.PN, "Test^Dog");
-            Attributes fmi = ds.createFileMetaInformation(UID.ExplicitVRLittleEndian);
-            try (DicomOutputStream dos = new DicomOutputStream(srcDcm.toFile())) {
-                dos.writeDataset(fmi, ds);
-            }
+            Path dcm1 = tempDir.resolve("sample1.dcm");
+            Path dcm2Copy = tempDir.resolve("sample1_copy.dcm");
+            writeMinimalDicom(dcm1, "1.2.840.10008.1.2.3.100", "1.2.840.10008.1.2.3.101", "1.2.840.10008.1.2.3.102");
+            Files.copy(dcm1, dcm2Copy);
 
-            File srcFile = srcDcm.toFile();
-            Set<String> seen = new HashSet<>();
-            assertFalse(db.isAlreadyImportedDicomFile(srcFile, seen));
-            // Same SOPInstanceUID within the same import batch is skipped
-            assertTrue(db.isAlreadyImportedDicomFile(srcFile, seen));
+            db.resetImportSessionStats();
+            db.addFilesAtPaths(Collections.singletonList(dcm1.toString()), false, true, false, false, true, true);
+            assertEquals(1, db.getStudies().size());
+            assertEquals(1, db.getStudies().get(0).getNumberOfImages());
+            assertEquals(0, db.getSessionDuplicatesSkipped());
 
-            // After adding to DB, a new import session also detects and skips it
-            db.addFilesAtPaths(java.util.Collections.singletonList(srcFile.getAbsolutePath()));
-            assertTrue(db.isAlreadyImportedDicomFile(srcFile, new HashSet<String>()));
+            // 同一SOPInstanceUIDの別パスファイルを再度インポートしても増えないこと
+            db.addFilesAtPaths(Collections.singletonList(dcm2Copy.toString()), false, true, false, false, true, true);
+            assertEquals(1, db.getStudies().size());
+            assertEquals(1, db.getStudies().get(0).getNumberOfImages());
+            assertEquals(1, db.getSessionDuplicatesSkipped());
+
+            // copyFilesThread経由（copyFiles=true）でも重複コピーが作成されないこと
+            Map<String, Object> opts = new HashMap<>();
+            opts.put("filesInput", Collections.singletonList(dcm2Copy.toString()));
+            opts.put("copyFiles", true);
+            opts.put("onlyDICOM", true);
+            db.copyFilesThread(opts);
+
+            assertEquals(1, db.getStudies().size());
+            assertEquals(1, db.getStudies().get(0).getNumberOfImages());
+            assertEquals(2, db.getSessionDuplicatesSkipped());
+            assertFalse(Files.exists(dbDir.resolve("DATA.noindex").resolve("Imported")));
         } finally {
             db.close();
+        }
+    }
+
+    @Test
+    void importSkipsDuplicateFilesEvenWhenUidsAreMissing(@TempDir Path tempDir) throws Exception {
+        Path dbDir = tempDir.resolve("db_nouid");
+        Files.createDirectories(dbDir);
+        DicomDatabase db = DicomDatabase.databaseAtPath(dbDir.toString());
+        try {
+            Path noUid1 = tempDir.resolve("nouid1.dcm");
+            Path noUid2 = tempDir.resolve("nouid2.dcm");
+            writeMinimalDicom(noUid1, null, "1.2.840.10008.1.2.3.201", null);
+            Files.copy(noUid1, noUid2);
+
+            db.resetImportSessionStats();
+            db.addFilesAtPaths(Collections.singletonList(noUid1.toString()), false, true, false, false, true, true);
+            db.addFilesAtPaths(Collections.singletonList(noUid2.toString()), false, true, false, false, true, true);
+
+            assertEquals(1, db.getStudies().size());
+            assertEquals(1, db.getStudies().get(0).getNumberOfImages());
+            assertEquals(1, db.getSessionDuplicatesSkipped());
+
+            Set<String> batchSeen = new HashSet<>();
+            assertTrue(db.isDuplicateForImport(noUid1.toFile(), batchSeen));
+        } finally {
+            db.close();
+        }
+    }
+
+    private static void writeMinimalDicom(Path target, String studyUid, String seriesUid, String sopUid)
+            throws Exception {
+        Attributes attrs = new Attributes();
+        attrs.setString(Tag.SOPClassUID, VR.UI, UID.SecondaryCaptureImageStorage);
+        if (sopUid != null) {
+            attrs.setString(Tag.SOPInstanceUID, VR.UI, sopUid);
+        }
+        if (studyUid != null) {
+            attrs.setString(Tag.StudyInstanceUID, VR.UI, studyUid);
+        }
+        if (seriesUid != null) {
+            attrs.setString(Tag.SeriesInstanceUID, VR.UI, seriesUid);
+        }
+        attrs.setString(Tag.PatientName, VR.PN, "Test^Dog");
+        attrs.setString(Tag.PatientID, VR.LO, "DOG-001");
+        attrs.setString(Tag.Modality, VR.CS, "OT");
+        attrs.setInt(Tag.Rows, VR.US, 2);
+        attrs.setInt(Tag.Columns, VR.US, 2);
+        attrs.setInt(Tag.SamplesPerPixel, VR.US, 1);
+        attrs.setString(Tag.PhotometricInterpretation, VR.CS, "MONOCHROME2");
+        attrs.setInt(Tag.BitsAllocated, VR.US, 8);
+        attrs.setInt(Tag.BitsStored, VR.US, 8);
+        attrs.setInt(Tag.HighBit, VR.US, 7);
+        attrs.setInt(Tag.PixelRepresentation, VR.US, 0);
+        attrs.setBytes(Tag.PixelData, VR.OB, new byte[] { 0, 1, 2, 3 });
+
+        Attributes fmi = sopUid != null ? attrs.createFileMetaInformation(UID.ExplicitVRLittleEndian) : null;
+        try (DicomOutputStream dos = new DicomOutputStream(new File(target.toString()))) {
+            if (fmi != null) {
+                dos.writeDataset(fmi, attrs);
+            } else {
+                dos.writeDataset(null, attrs);
+            }
         }
     }
 }
