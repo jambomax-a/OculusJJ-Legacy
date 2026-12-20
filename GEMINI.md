@@ -76,15 +76,15 @@ Horos (Objective-C) のクラス構造・メソッド名を可能な限り対応
 | ブラウザツールバー | `BrowserController` Toolbar | `ui/BrowserToolbar.java` | 検索、モダリティフィルタ、時間フィルタ、PACS、匿名化、CD焼録等のツールバー。 |
 | 患者/検査アウトライン表 | `BrowserOutlineView` | `ui/DatabaseOutlineView.java`<br>`ui/DatabaseOutlineTreeModel.java` | Study → Series の階層ツリーテーブル表示（右クリック4Dメニュー等を含む）。 |
 | アルバム・スマートアルバム | `DicomAlbum` | `model/DicomAlbum.java`<br>`model/AlbumRuleEngine.java`<br>`ui/AlbumTableView.java` | 通常アルバムと条件式（`$TODAY`等のマクロ対応）によるスマートアルバム管理。 |
-| ローカルDB管理 | `DicomDatabase.m` | `model/DicomDatabase.java`<br>`repository/SqliteService.java`<br>`repository/LocalDicomRepository.java` | SQLiteによる `DicomStudy` → `DicomSeries` → `DicomImage` 階層の永続化。 |
+| ローカルDB管理 | `DicomDatabase.m` | `model/DicomDatabase.java`<br>`repository/SqliteService.java`<br>`repository/LocalDicomRepository.java` | SQLiteによる `DicomStudy` → `DicomSeries` → `DicomImage` 階層の永続化。Horos準拠の `DATABASE.noindex/<10000単位>/<連番>.<ext>` 格納、インポート重複防止（`SOPInstanceUID` / 欠落時SHA-256）、`Series.thumbnail` BLOB 永続化に対応。 |
 | DICOMインポート/解析 | `DicomFile` / `DCMObject` | `model/DicomFileImporter.java`<br>`util/DicomMetadataParser.java`<br>`model/TransferSyntaxHandler.java`<br>`model/DicomSequenceParser.java` | ファイル検証、転送構文（圧縮/非圧縮）判定、ネストされたSequenceタグ解析、`DICOMDIR` 解析。 |
 
 ### 4.3 2D ビューワー・画像処理・ROI
 | 役割 | Horos (Obj-C) | OculusJJ (Java) | 説明 |
 | :--- | :--- | :--- | :--- |
-| **2Dビューワーウィンドウ** | **`ViewerController.m`** | **`ui/ViewerController.java`** | 2Dビューアのフレーム管理、シリーズ切り替え、ウィンドウタイリング、3D/MPR起動。 |
+| **2Dビューワーウィンドウ** | **`ViewerController.m`** | **`ui/ViewerController.java`** | 2Dビューアのフレーム管理、シリーズ切り替え、ウィンドウタイリング、3D/MPR起動。サムネイル一覧は専用スレッド構築＋`Series.thumbnail` キャッシュ永続化、`ThumbnailsListPanel` と連動した軽量ハイライト同期を実施。 |
 | **ハンギングプロトコル** | `WindowLayoutManager.m`<br>`BrowserController.m` | **`ui/HangingProtocolManager.java`** | モダリティ・検査名に応じた画面分割（WindowsTiling / ImageTiling）、Series並び替え、過去検査比較（Comparative Studies / `previousSeriesMode`）の自動割り当て。 |
-| **2D画像キャンバス** | **`DCMView.m`** | **`ui/DCMView.java`** | **描画・マウス操作の核**。WL/WW調整、Zoom/Pan/回転、1ビュー内グリッド表示（ImageTiling）、ROI描画・操作、クロスリファレンス線・Overflow Lines、オーバーレイ表示、ビューア間同期。 |
+| **2D画像キャンバス** | **`DCMView.m`** | **`ui/DCMView.java`** | **描画・マウス操作の核**。WL/WW調整、Zoom/Pan/回転、1ビュー内グリッド表示（ImageTiling）、ROI描画・操作、クロスリファレンス線・Overflow Lines、オーバーレイ表示、ビューア間同期。シリーズ跨ぎスクロール（`scrollThroughSeriesMode`）は Horos 準拠で既定 `CR/MG/RF/DR/DX/OT` のみ有効（`CT/MR` 等は境界停止）。 |
 | **1スライス画素モデル** | **`DCMPix.m`** | **`model/DicomPix.java`** | **ピクセル演算の核**。16bit/float画素保持、WL/WW LUT変換、CLUT適用、3x3/5x5畳み込みフィルタ、サブトラクション（減算）、SUV換算、RGB/BW変換、セグメンテーションオーバーレイ保持。 |
 | **ROI（関心領域・計測）** | **`ROI.m`** | **`model/ROI.java`** | 距離・角度・矩形・楕円・ポリゴン・ペンシル・ブラシROI。モルフォロジー膨張/収縮（Dilate/Erode）、グループ化、スライス間伝播・欠損補間、Undo/Redo (`AnnotationUndoManager`)。獣医心臓ROIとしてVHS（T4基準の長軸・短軸）／VLAS／M-VLAS（左房背側ドーム）にも対応し、六点・四点・五点のガイド付き入力と実寸換算表示を提供。 |
 | 2Dビューアツールバー | `ViewerController` Toolbar | `ui/ToolbarPanel.java`<br>`ui/ToolbarPanelController.java` | 2Dビューア上部のツール切替、WL/WWプリセット、CLUT、Fusion、Shutter等。 |
@@ -136,4 +136,6 @@ Horos (Objective-C) のクラス構造・メソッド名を可能な限り対応
 8. **AI / LLM 機能のセキュリティ制約と画像解析機能との区別**:
    - **アルゴリズムの区別**: 既存の `Grow Region` / `Set Pixel Values`（`SegmentationEngine.java`）は閾値・近傍条件に基づく対話的3D領域成長アルゴリズム（純Java実装）であり、機械学習（ML）推論や外部LLM連携ではありません。LLMレポート草稿支援（`AITextClient` / `AIReportDraftDialog`）と混同しないでください。
    - **プライバシーと通信・認証の原則**: LLM草稿支援はローカルOllama接続を既定とし、外部クラウド（OpenAI互換）接続時は **HTTPS通信のみ許可（非TLSの外部HTTPは拒否）** します。また、**APIキーは設定ファイルやXMLに保存せず環境変数 `OCULUSJJ_LLM_API_KEY` からのみ取得**し、**DICOMメタデータや患者画像は自動添付しない**（手入力メモのみを送信対象とし、クラウド送信時は毎回送信先と内容の確認を行う）設計を厳守してください。
+9. **実装・デバッグは常に Horos (`horos-20240407/`) を基準仕様とすること**:
+   - 既存機能の不具合修正・挙動調整・ストレージ構造・UI操作仕様で迷った場合は、推測や独自仕様ではなく、まずリポジトリ内の **`horos-20240407/`** の実装（正解仕様）を確認し、Horos 準拠を一貫して優先してください。
 

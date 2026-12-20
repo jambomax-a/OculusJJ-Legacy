@@ -1,9 +1,17 @@
 # OculusJJ HOROS Java Port - 実装状況サマリー
 
-> **更新日:** 2026-12-10 (DICOMweb: QIDO-RS / WADO-RS / STOW-RS 対応) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
+> **更新日:** 2026-12-20 (DBインポート堅牢化・サムネイルキャッシュ・スクロール挙動のHoros準拠化) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
 > **Javaソースファイル数:** 128 Javaファイル（本体109 + OpenCVブリッジ19）
 > **HOROS-20240407参照ソース:** 337 .m, 1088 .h, 205 .mm (Objective-C/Cocoa)
 > **依存関係:** dcm4che-core 5.34.1 / LWJGL 3.2.3 / SQLite JDBC 3.44.1
+
+## [2026-12-19 更新] — DBインポート堅牢化・サムネイルキャッシュ・スクロール挙動のHoros準拠化
+
+- **インポート重複防止 (`DicomDatabase.java`, `9fbe132`)**: `isDuplicateForImport()` / `containsImageBySopInstanceUID()` により `copyFilesThread()`・`addFilesDescribedInDictionaries()` で既存 DB および同一バッチ内の重複をコピー前にスキップ。`SOPInstanceUID` 欠落ファイルには SHA-256 プレフィックスベースの決定的 ID (`NOUID-<hash>`) を付与し、`StudyInstanceUID` 空値も `"noStudyID"` に正規化。
+- **格納フォルダ構造の Horos 準拠化 (`DicomDatabase.java`, `e723997`)**: `computeDataFileIndex()` / `uniquePathForNewDataFileWithExtension()` を Horos 準拠の `DATABASE.noindex/<10000単位>/<連番>.<ext>` に実装し、`copyImportedFile()` および `importFilesFromIncomingDirLocked()` の両方を統一（`INCOMING` 側の重複スキップ含む）。
+- **サムネイルキャッシュ永続化・複数タイル同期 (`DicomDatabase.java`, `ViewerController.java`, `ThumbnailsListPanel.java`, `8e941de`)**: `Series.thumbnail` BLOB カラムとマイグレーション・`updateSeriesThumbnail()` を追加。`matrixBuilderExecutor` を `backgroundLoader` から分離し、世代番号で古い構築を破棄。生成済みサムネイルは代表中央スライスから JPEG エンコードしてメモリ＋SQLite にキャッシュ。フォーカス切替時は再構築せず `refreshMatrixHighlights()` / `refreshAllViewerMatrixHighlights()` でハイライト色のみ軽量同期、`ThumbnailsListPanel.setThumbnailsView()` の早期リターンを復元。
+- **シリーズ跨ぎスクロールの Horos 準拠化 (`DCMView.java`, `PreferencesController.java`, `651f1df`)**: `viewers.scrollThroughSeriesMode`（`Modalities` / `All` / `None`）を接続し、既定の `Modalities` では Horos と同じく `CR/MG/RF/DR/DX/OT` のみ有効・`CT/MR/PT/US` 等は先頭/末尾で停止するよう修正。
+- **テスト**: `DicomDatabaseTest`（重複インポート・Horos 連番フォルダ・`INCOMING`・`Series.thumbnail` 永続化）および `DCMViewScrollThroughSeriesTest` を追加し、`./gradlew test` 全合格。
 
 ## [2026-12-10 更新] — DICOMweb (QIDO-RS / WADO-RS / STOW-RS) 対応
 
