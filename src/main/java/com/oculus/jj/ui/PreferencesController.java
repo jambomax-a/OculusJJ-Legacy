@@ -1069,7 +1069,8 @@ public class PreferencesController extends JFrame {
                 ck("viewers.roiUnnamed", true, LanguageManager.get("prefs.v.roi_unnamed", "New ROIs are unnamed")));
         JPanel ssRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 2));
         ssRow.add(new JLabel(LanguageManager.get("prefs.v.scroll_series", "Scroll through image and series for:")));
-        ssRow.add(new JComboBox<>(new String[] { "Modalities", "All", "None" }));
+        ssRow.add(preferenceCombo("viewers.scrollThroughSeriesMode", 0,
+                new String[] { "Modalities", "All", "None" }));
         miscLeft.add(ssRow);
         miscLeft.add(ck("viewers.clutBars", false,
                 LanguageManager.get("prefs.v.keep_clut_bars", "Keep CLUT Bars when exporting Screen Captures")));

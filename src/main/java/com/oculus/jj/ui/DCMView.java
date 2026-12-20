@@ -2131,23 +2131,74 @@ public class DCMView extends JPanel {
         setScaleValue(nextScale);
     }
 
+    private static boolean isDefaultScrollThroughModality(String modality) {
+        if (modality == null) {
+            return false;
+        }
+        switch (modality) {
+            case "CR":
+            case "MG":
+            case "RF":
+            case "DR":
+            case "DX":
+            case "OT":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * HOROS-20240407準拠: DefaultsOsiriX.m 1174-1180行目 / DCMView.m 2669-2680行目
+     * mode 0 = Modalities (既定: CR/MG/RF/DR/DX/OT のみ有効、CT/MR等は無効)
+     * mode 1 = All (全モダリティで有効)
+     * mode 2 = None (全モダリティで無効)
+     */
+    static boolean shouldScrollThroughSeries(String modalities, int mode) {
+        if (mode == 2) {
+            return false;
+        }
+        if (mode == 1) {
+            return true;
+        }
+        if (modalities == null || modalities.trim().isEmpty()) {
+            return false;
+        }
+        for (String raw : modalities.split("[\\\\,]")) {
+            String m = raw.trim().toUpperCase(java.util.Locale.ROOT);
+            if (m.isEmpty()) {
+                continue;
+            }
+            if (com.oculus.jj.config.AppPreferences.getBool(
+                    "viewers.scrollThroughSeriesFor." + m, isDefaultScrollThroughModality(m))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * scrollThroughSeriesIfNecessary - シリーズを跨いだスクロール
      * HOROS-20240407準拠: DCMView.m scrollThroughSeriesIfNecessary:
      */
     protected void scrollThroughSeriesIfNecessary(int delta) {
-        // HOROS-20240407準拠: DCMView.m 5016行目 - scrollThroughSeries 設定を確認
-        boolean scrollThroughSeries = true; // TODO: ユーザー設定から取得
+        int mode = com.oculus.jj.config.AppPreferences.getInt("viewers.scrollThroughSeriesMode", 0);
+        String modality = (curDCM != null) ? curDCM.getModality() : null;
+        if ((modality == null || modality.trim().isEmpty()) && curDCM != null
+                && curDCM.getImageObj() != null && curDCM.getImageObj().getSeries() != null) {
+            modality = curDCM.getImageObj().getSeries().getModality();
+        }
+        if (!shouldScrollThroughSeries(modality, mode)) {
+            return;
+        }
 
-        if (scrollThroughSeries) {
-            javax.swing.JFrame window = (javax.swing.JFrame) javax.swing.SwingUtilities.getWindowAncestor(this);
-            if (window instanceof ViewerController) {
-                ViewerController controller = (ViewerController) window;
-                if (delta > 0) {
-                    controller.loadSeriesDown();
-                } else {
-                    controller.loadSeriesUp();
-                }
+        java.awt.Window window = javax.swing.SwingUtilities.getWindowAncestor(this);
+        if (window instanceof ViewerController) {
+            ViewerController controller = (ViewerController) window;
+            if (delta > 0) {
+                controller.loadSeriesDown();
+            } else {
+                controller.loadSeriesUp();
             }
         }
     }
