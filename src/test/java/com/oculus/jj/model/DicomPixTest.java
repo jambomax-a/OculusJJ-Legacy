@@ -123,4 +123,65 @@ class DicomPixTest {
         assertNotEquals(legacy, selectedFields);
         assertEquals("PATIENT_UNKNOWN", DicomDatabase.createPatientUID(null, null, null, false, false, false));
     }
+
+    @Test
+    void isColorPhotometricDetectsColorAndGrayscaleModalities() {
+        assertTrue(DicomPix.isColorPhotometric("RGB", 3));
+        assertTrue(DicomPix.isColorPhotometric("YBR_FULL", 3));
+        assertTrue(DicomPix.isColorPhotometric("YBR_FULL_422", 3));
+        assertTrue(DicomPix.isColorPhotometric("PALETTE COLOR", 1));
+        assertTrue(DicomPix.isColorPhotometric("MONOCHROME2", 3));
+
+        org.junit.jupiter.api.Assertions.assertFalse(DicomPix.isColorPhotometric("MONOCHROME2", 1));
+        org.junit.jupiter.api.Assertions.assertFalse(DicomPix.isColorPhotometric("MONOCHROME1", 1));
+        org.junit.jupiter.api.Assertions.assertFalse(DicomPix.isColorPhotometric(null, 1));
+    }
+
+    @Test
+    void loadImagePreservesRgbColorPixels(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir)
+            throws Exception {
+        java.nio.file.Path dcmPath = tempDir.resolve("color_doppler.dcm");
+        org.dcm4che3.data.Attributes attrs = new org.dcm4che3.data.Attributes();
+        attrs.setString(org.dcm4che3.data.Tag.SOPClassUID, org.dcm4che3.data.VR.UI,
+                org.dcm4che3.data.UID.SecondaryCaptureImageStorage);
+        attrs.setString(org.dcm4che3.data.Tag.SOPInstanceUID, org.dcm4che3.data.VR.UI, "1.2.840.10008.99.777.1");
+        attrs.setString(org.dcm4che3.data.Tag.StudyInstanceUID, org.dcm4che3.data.VR.UI, "1.2.840.10008.99.777.2");
+        attrs.setString(org.dcm4che3.data.Tag.SeriesInstanceUID, org.dcm4che3.data.VR.UI, "1.2.840.10008.99.777.3");
+        attrs.setString(org.dcm4che3.data.Tag.Modality, org.dcm4che3.data.VR.CS, "US");
+        attrs.setInt(org.dcm4che3.data.Tag.SamplesPerPixel, org.dcm4che3.data.VR.US, 3);
+        attrs.setInt(org.dcm4che3.data.Tag.PlanarConfiguration, org.dcm4che3.data.VR.US, 0);
+        attrs.setString(org.dcm4che3.data.Tag.PhotometricInterpretation, org.dcm4che3.data.VR.CS, "RGB");
+        attrs.setInt(org.dcm4che3.data.Tag.Rows, org.dcm4che3.data.VR.US, 2);
+        attrs.setInt(org.dcm4che3.data.Tag.Columns, org.dcm4che3.data.VR.US, 2);
+        attrs.setInt(org.dcm4che3.data.Tag.BitsAllocated, org.dcm4che3.data.VR.US, 8);
+        attrs.setInt(org.dcm4che3.data.Tag.BitsStored, org.dcm4che3.data.VR.US, 8);
+        attrs.setInt(org.dcm4che3.data.Tag.HighBit, org.dcm4che3.data.VR.US, 7);
+        attrs.setInt(org.dcm4che3.data.Tag.PixelRepresentation, org.dcm4che3.data.VR.US, 0);
+        // 2x2 RGB: red, green, blue, yellow
+        byte[] rgbBytes = new byte[] {
+                (byte) 255, 0, 0,
+                0, (byte) 255, 0,
+                0, 0, (byte) 255,
+                (byte) 255, (byte) 255, 0
+        };
+        attrs.setBytes(org.dcm4che3.data.Tag.PixelData, org.dcm4che3.data.VR.OB, rgbBytes);
+
+        org.dcm4che3.data.Attributes fmi = attrs.createFileMetaInformation(
+                org.dcm4che3.data.UID.ExplicitVRLittleEndian);
+        try (org.dcm4che3.io.DicomOutputStream dos = new org.dcm4che3.io.DicomOutputStream(dcmPath.toFile())) {
+            dos.writeDataset(fmi, attrs);
+        }
+
+        DicomPix pix = new DicomPix(dcmPath.toString(), 0, 1, 0, "1", false, null);
+        pix.loadImage();
+
+        assertTrue(pix.isColorImage());
+        java.awt.image.BufferedImage img = pix.getBufferedImage();
+        org.junit.jupiter.api.Assertions.assertNotNull(img);
+        int pixel00 = img.getRGB(0, 0);
+        int r = (pixel00 >> 16) & 0xFF;
+        int b = pixel00 & 0xFF;
+        assertTrue(r > 200, "Expected red channel > 200, got " + r);
+        assertTrue(b < 50, "Expected blue channel < 50, got " + b);
+    }
 }

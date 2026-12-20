@@ -1,9 +1,14 @@
 # OculusJJ HOROS Java Port - 実装状況サマリー
 
-> **更新日:** 2026-12-20 (DBインポート堅牢化・サムネイルキャッシュ・スクロール挙動のHoros準拠化) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
+> **更新日:** 2026-12-20 (v0.8.3: カラーDICOM表示修正) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
 > **Javaソースファイル数:** 128 Javaファイル（本体109 + OpenCVブリッジ19）
 > **HOROS-20240407参照ソース:** 337 .m, 1088 .h, 205 .mm (Objective-C/Cocoa)
 > **依存関係:** dcm4che-core 5.34.1 / LWJGL 3.2.3 / SQLite JDBC 3.44.1
+
+## [2026-12-20 更新] — v0.8.3 カラーDICOM表示修正
+
+- `DicomPix.java`: `readHeader()` で `SamplesPerPixel (0028,0002)` を読み込み、`isColorPhotometric()` / `isColorImage()` で `RGB` / `YBR` / `PALETTE COLOR` / `CMYK` / `SamplesPerPixel > 1` をカラー画像として判定。`loadImage()` ではカラー画像時にグレースケール用 `readRaster()` 経路をスキップして `reader.read()` でそのまま `bufferedImage` に保持するよう修正し、カラードップラー US 等がモノクロ化される不具合を解消。非カラー時も `raster.getNumBands() == 1` かつ画素数一致を確認。
+- `DicomPixTest.java`: `isColorPhotometricDetectsColorAndGrayscaleModalities` および `loadImagePreservesRgbColorPixels` を追加し、`./gradlew test` 全合格。
 
 ## [2026-12-19 更新] — DBインポート堅牢化・サムネイルキャッシュ・スクロール挙動のHoros準拠化
 

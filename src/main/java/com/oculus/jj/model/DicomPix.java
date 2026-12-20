@@ -140,6 +140,7 @@ public class DicomPix {
     // HOROS-20240407準拠: Photometric Interpretation (0028,0004)
     // MONOCHROME1, MONOCHROME2, RGB, YBR_FULL 等
     private String photometricInterpretation = "MONOCHROME2";
+    private int samplesPerPixel = 1;
 
     // HOROS-20240407準拠: DCMPix.m 3655行目 - modalityString
     // Modality (0008,0060) - モダリティ（CT, MR, CR, USなど）
@@ -152,10 +153,25 @@ public class DicomPix {
         return photometricInterpretation;
     }
 
-    /** true の場合 RGB系データ（RGB / YBR_FULL / YBR_I422 等） */
+    static boolean isColorPhotometric(String photometricInterpretation, int samplesPerPixel) {
+        if (samplesPerPixel > 1) {
+            return true;
+        }
+        if (photometricInterpretation == null) {
+            return false;
+        }
+        String pi = photometricInterpretation.trim().toUpperCase(java.util.Locale.ROOT);
+        return pi.contains("RGB") || pi.contains("YBR") || pi.contains("PALETTE") || pi.contains("CMYK");
+    }
+
+    /** true の場合 カラー画像（RGB / YBR / PALETTE COLOR / CMYK / SamplesPerPixel > 1） */
+    public boolean isColorImage() {
+        return isColorPhotometric(photometricInterpretation, samplesPerPixel);
+    }
+
+    /** true の場合 RGB系データ（RGB / YBR_FULL / YBR_I422 / PALETTE COLOR 等） */
     public boolean isRGB() {
-        String pi = photometricInterpretation;
-        return pi != null && (pi.toUpperCase().contains("RGB") || pi.toUpperCase().contains("YBR"));
+        return isColorImage();
     }
 
     /**
@@ -282,6 +298,7 @@ public class DicomPix {
             // + "x" + height + ", isSigned: "
             // // + isSigned + ", path: " + path);
             this.modality = attrs.getString(0x00080060); // Modality
+            this.samplesPerPixel = attrs.getInt(0x00280002, 1); // SamplesPerPixel
             this.photometricInterpretation = attrs.getString(0x00280004, // PhotometricInterpretation
                     "MONOCHROME2");
 
@@ -701,70 +718,72 @@ public class DicomPix {
                 // 初回読み込み時はWindow設定をせず、生のデータを取得する
                 // これにより16bitの精度を保持し、メモリ内での高速なWW/WL調整を可能にする
                 int frameIndex = frameNumber >= 0 ? frameNumber : 0;
+                boolean colorImage = isColorImage();
 
-                try {
-                    // // logger.debug("Attempting to read raw frame {} from DICOM file",
-                    // frameIndex);
-                    // HOROS-20240407準拠: ライブラリによるPhotometric Interpretationの自動変換を避けるため
-                    // read() ではなく readRaster() を使用して生のピクセルデータを取得する
-                    java.awt.image.Raster raster = reader.readRaster(frameIndex, param);
+                if (!colorImage) {
+                    try {
+                        // HOROS-20240407準拠: グレースケール画像はライブラリによるPhotometric変換を避けるため
+                        // read() ではなく readRaster() を使用して生の1バンドピクセルデータを取得する
+                        java.awt.image.Raster raster = reader.readRaster(frameIndex, param);
 
-                    if (Thread.currentThread().isInterrupted())
-                        return;
+                        if (Thread.currentThread().isInterrupted())
+                            return;
 
-                    if (raster != null) {
-                        width = raster.getWidth();
-                        height = raster.getHeight();
-
-                        // DataBufferから16bitデータを直接抽出
-                        java.awt.image.DataBuffer dataBuffer = raster.getDataBuffer();
-                        short[] tempData = null;
-                        if (dataBuffer instanceof java.awt.image.DataBufferUShort) {
-                            tempData = ((java.awt.image.DataBufferUShort) dataBuffer).getData();
-                        } else if (dataBuffer instanceof java.awt.image.DataBufferShort) {
-                            tempData = ((java.awt.image.DataBufferShort) dataBuffer).getData();
-                        } else if (dataBuffer instanceof java.awt.image.DataBufferByte) {
-                            byte[] byteData = ((java.awt.image.DataBufferByte) dataBuffer).getData();
-                            tempData = new short[byteData.length];
-                            for (int i = 0; i < byteData.length; i++) {
-                                tempData[i] = (short) (byteData[i] & 0xFF);
-                                if (i % 100000 == 0 && Thread.currentThread().isInterrupted())
-                                    return;
-                            }
-                        } else {
-                            // その他のケース（int等）
-                            int totalPixels = width * height;
-                            tempData = new short[totalPixels];
-                            int[] pixelRow = new int[width];
-                            for (int y = 0; y < height; y++) {
-                                if (Thread.currentThread().isInterrupted())
-                                    return;
-                                raster.getPixels(0, y, width, 1, pixelRow);
-                                for (int x = 0; x < width; x++) {
-                                    tempData[y * width + x] = (short) pixelRow[x];
+                        if (raster != null && raster.getNumBands() == 1) {
+                            int rw = raster.getWidth();
+                            int rh = raster.getHeight();
+                            java.awt.image.DataBuffer dataBuffer = raster.getDataBuffer();
+                            short[] tempData = null;
+                            if (dataBuffer instanceof java.awt.image.DataBufferUShort) {
+                                tempData = ((java.awt.image.DataBufferUShort) dataBuffer).getData();
+                            } else if (dataBuffer instanceof java.awt.image.DataBufferShort) {
+                                tempData = ((java.awt.image.DataBufferShort) dataBuffer).getData();
+                            } else if (dataBuffer instanceof java.awt.image.DataBufferByte) {
+                                byte[] byteData = ((java.awt.image.DataBufferByte) dataBuffer).getData();
+                                tempData = new short[byteData.length];
+                                for (int i = 0; i < byteData.length; i++) {
+                                    tempData[i] = (short) (byteData[i] & 0xFF);
+                                    if (i % 100000 == 0 && Thread.currentThread().isInterrupted())
+                                        return;
+                                }
+                            } else {
+                                int totalPixels = rw * rh;
+                                tempData = new short[totalPixels];
+                                int[] pixelRow = new int[rw];
+                                for (int y = 0; y < rh; y++) {
+                                    if (Thread.currentThread().isInterrupted())
+                                        return;
+                                    raster.getPixels(0, y, rw, 1, pixelRow);
+                                    for (int x = 0; x < rw; x++) {
+                                        tempData[y * rw + x] = (short) pixelRow[x];
+                                    }
                                 }
                             }
+
+                            if (tempData != null && tempData.length == rw * rh) {
+                                width = rw;
+                                height = rh;
+                                this.rawShortData = tempData;
+                                isGrayscale = true;
+                                applyWLWWInMemory();
+                            }
                         }
-                        this.rawShortData = tempData;
-
-                        isGrayscale = true; // readRaster() で取得したデータはグレースケールとして処理
-
-                        // 現在のWL/WWをメモリ内で適用
-                        applyWLWWInMemory();
-
-                        // // logger.debug("Successfully loaded and processed raw DICOM raster: {}x{}",
-                        // width, height);
+                    } catch (Throwable e) {
+                        // readRaster失敗時は reader.read() へフォールバック
                     }
-                } catch (Throwable e) {
-                    // readRaster失敗時は read() へフォールバック
+                }
+
+                if (bufferedImage == null && rawShortData == null) {
                     BufferedImage rawImg = reader.read(frameIndex, param);
                     if (rawImg != null) {
                         width = rawImg.getWidth();
                         height = rawImg.getHeight();
-                        isGrayscale = (rawImg.getType() == BufferedImage.TYPE_USHORT_GRAY ||
-                                rawImg.getType() == BufferedImage.TYPE_BYTE_GRAY ||
-                                rawImg.getColorModel().getColorSpace()
-                                        .getType() == java.awt.color.ColorSpace.TYPE_GRAY);
+                        boolean detectedGray = !colorImage
+                                && (rawImg.getType() == BufferedImage.TYPE_USHORT_GRAY
+                                        || rawImg.getType() == BufferedImage.TYPE_BYTE_GRAY
+                                        || rawImg.getColorModel().getColorSpace()
+                                                .getType() == java.awt.color.ColorSpace.TYPE_GRAY);
+                        isGrayscale = detectedGray;
 
                         if (isGrayscale) {
                             short[] tempData = null;
@@ -796,10 +815,11 @@ public class DicomPix {
                                 }
                             }
                             this.rawShortData = tempData;
+                            applyWLWWInMemory();
                         } else {
-                            bufferedImage = rawImg;
+                            this.rawShortData = null;
+                            this.bufferedImage = rawImg;
                         }
-                        applyWLWWInMemory();
                     }
                 }
 
