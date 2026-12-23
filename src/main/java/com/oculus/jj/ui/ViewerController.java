@@ -494,27 +494,43 @@ public class ViewerController extends JFrame {
      * 画像の非同期読み込みを開始
      * HOROS-20240407準拠: ViewerController.m startLoadImageThread
      */
+    static int[] getPrefetchRange(int center, int size, int radius) {
+        int safeCenter = Math.max(0, Math.min(center, Math.max(0, size - 1)));
+        int safeRadius = Math.max(0, radius);
+        int start = Math.max(0, safeCenter - safeRadius);
+        int end = Math.min(Math.max(0, size), safeCenter + safeRadius + 1);
+        return new int[] { start, end };
+    }
+
     public void startLoadImageThread() {
         backgroundLoader.submit(() -> {
             // 現在の画像を最優先でロード
             if (imageView != null && imageView.getCurDCM() != null) {
                 imageView.getCurDCM().loadImage();
-                SwingUtilities.invokeLater(() -> {
-                    imageView.repaint();
-                });
+                SwingUtilities.invokeLater(imageView::repaint);
             }
 
-            // 残りの画像をロード
+            // 全スライスを一度に保持せず、現在位置の前後だけを限定して先読みする。
+            // DicomPixはDicomImageにキャッシュされるため、スクロールやシリーズ再表示でも再利用できる。
+            final int PREFETCH_RADIUS = 12;
+            int center = imageView != null ? imageView.getCurImage() : 0;
+            java.util.List<DicomPix> flat = new java.util.ArrayList<>();
             synchronized (pixList) {
-                for (List<DicomPix> row : pixList) {
-                    for (DicomPix pix : row) {
-                        if (pix != null) {
-                            pix.loadImage();
-                        }
+                for (java.util.List<DicomPix> row : pixList) {
+                    if (row != null) {
+                        flat.addAll(row);
                     }
                 }
             }
-            // 全て読み込み終わったら再描画（アノテーションなどの更新のため）
+
+            int[] prefetchRange = getPrefetchRange(center, flat.size(), PREFETCH_RADIUS);
+            for (int i = prefetchRange[0]; i < prefetchRange[1]; i++) {
+                DicomPix pix = flat.get(i);
+                if (pix != null && pix.getBufferedImageNoLoad() == null) {
+                    pix.loadImage();
+                }
+            }
+
             SwingUtilities.invokeLater(() -> {
                 if (imageView != null)
                     imageView.repaint();
@@ -1040,13 +1056,16 @@ public class ViewerController extends JFrame {
         List<Object> correspondingObjects = new ArrayList<>();
 
         for (com.oculus.jj.model.DicomImage img : loadList) {
-            // HOROS-20240407準拠: 各フレーム/画像に対して独立したDicomPixインスタンスを作成する
-            // (ROIリストなどを独立させるため、DicomImageでのキャッシュは最小限に留めるか、
-            // フレームごとに独立させる必要がある)
-            com.oculus.jj.model.DicomPix dcmPix = new com.oculus.jj.model.DicomPix(
-                    img,
-                    img.getFrameID() != null ? img.getFrameID() : 0,
-                    loadList.size());
+            // 同じDicomImageが既にDicomPixを保持している場合は再利用する。
+            // 画像切替だけでなくシリーズ再表示時のヘッダー再パースとオブジェクト再生成を避ける。
+            com.oculus.jj.model.DicomPix dcmPix = img.getCachedDicomPix();
+            if (dcmPix == null) {
+                dcmPix = new com.oculus.jj.model.DicomPix(
+                        img,
+                        img.getFrameID() != null ? img.getFrameID() : 0,
+                        loadList.size());
+                img.setCachedDicomPix(dcmPix);
+            }
 
             viewerPix.add(dcmPix);
             correspondingObjects.add(img);
@@ -1593,7 +1612,11 @@ public class ViewerController extends JFrame {
                                                 return Integer.compare(ia, ib);
                                             });
                                             com.oculus.jj.model.DicomImage repImg = sortedImgs.get(sortedImgs.size() / 2);
-                                            com.oculus.jj.model.DicomPix pix = new com.oculus.jj.model.DicomPix(repImg);
+                                            com.oculus.jj.model.DicomPix pix = repImg.getCachedDicomPix();
+                                            if (pix == null) {
+                                                pix = new com.oculus.jj.model.DicomPix(repImg);
+                                                repImg.setCachedDicomPix(pix);
+                                            }
                                             java.awt.image.BufferedImage thumb = pix.generateThumbnail(100, 120);
                                             if (thumb != null) {
                                                 byte[] jpegBytes = encodeThumbnailAsJpeg(thumb);

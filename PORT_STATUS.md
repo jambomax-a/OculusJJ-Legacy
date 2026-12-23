@@ -1,9 +1,16 @@
 # OculusJJ HOROS Java Port - 実装状況サマリー
 
-> **更新日:** 2026-12-20 (v0.8.3: カラーDICOM表示修正) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
+> **更新日:** 2026-12-23 (シリーズ切替・DICOM画像キャッシュ最適化) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
 > **Javaソースファイル数:** 128 Javaファイル（本体109 + OpenCVブリッジ19）
 > **HOROS-20240407参照ソース:** 337 .m, 1088 .h, 205 .mm (Objective-C/Cocoa)
 > **依存関係:** dcm4che-core 5.34.1 / LWJGL 3.2.3 / SQLite JDBC 3.44.1
+
+## [2026-12-23 更新] — CT/MRIシリーズ切替・画像キャッシュ最適化
+
+- `ViewerController.java`: シリーズ切替時に `DicomImage.cachedDicomPix` を再利用し、全スライスを再生成しないよう修正。サムネイル生成も同じキャッシュを使用し、ヘッダー再パースとオブジェクト再生成を抑制。
+- `startLoadImageThread()`: 全スライスの一括先読みを廃止し、現在スライスから前後12枚のみを限定先読み。先頭・末尾・サイズ0でも配列境界を越えない範囲計算を追加。
+- `DicomImageCacheTest` / `DCMViewScrollThroughSeriesTest`: キャッシュ再利用とプレフェッチ境界の回帰テストを追加し、対象テストが成功。
+- 日本語環境設定ナビゲーションの `CD/DVDかいみみん` を `CD/DVD焼録` に修正。
 
 ## [2026-12-20 更新] — v0.8.3 カラーDICOM表示修正
 

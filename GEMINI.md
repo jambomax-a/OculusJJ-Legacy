@@ -82,7 +82,7 @@ Horos (Objective-C) のクラス構造・メソッド名を可能な限り対応
 ### 4.3 2D ビューワー・画像処理・ROI
 | 役割 | Horos (Obj-C) | OculusJJ (Java) | 説明 |
 | :--- | :--- | :--- | :--- |
-| **2Dビューワーウィンドウ** | **`ViewerController.m`** | **`ui/ViewerController.java`** | 2Dビューアのフレーム管理、シリーズ切り替え、ウィンドウタイリング、3D/MPR起動。サムネイル一覧は専用スレッド構築＋`Series.thumbnail` キャッシュ永続化、`ThumbnailsListPanel` と連動した軽量ハイライト同期を実施。 |
+| **2Dビューワーウィンドウ** | **`ViewerController.m`** | **`ui/ViewerController.java`** | 2Dビューアのフレーム管理、シリーズ切り替え、ウィンドウタイリング、3D/MPR起動。`DicomImage.cachedDicomPix` を再利用し、全スライス先読みを現在スライス前後12枚に限定。サムネイル一覧は専用スレッド構築＋`Series.thumbnail` キャッシュ永続化、`ThumbnailsListPanel` と連動した軽量ハイライト同期を実施。 |
 | **ハンギングプロトコル** | `WindowLayoutManager.m`<br>`BrowserController.m` | **`ui/HangingProtocolManager.java`** | モダリティ・検査名に応じた画面分割（WindowsTiling / ImageTiling）、Series並び替え、過去検査比較（Comparative Studies / `previousSeriesMode`）の自動割り当て。 |
 | **2D画像キャンバス** | **`DCMView.m`** | **`ui/DCMView.java`** | **描画・マウス操作の核**。WL/WW調整、Zoom/Pan/回転、1ビュー内グリッド表示（ImageTiling）、ROI描画・操作、クロスリファレンス線・Overflow Lines、オーバーレイ表示、ビューア間同期。シリーズ跨ぎスクロール（`scrollThroughSeriesMode`）は Horos 準拠で既定 `CR/MG/RF/DR/DX/OT` のみ有効（`CT/MR` 等は境界停止）。 |
 | **1スライス画素モデル** | **`DCMPix.m`** | **`model/DicomPix.java`** | **ピクセル演算の核**。16bit/float画素保持、WL/WW LUT変換、CLUT適用、3x3/5x5畳み込みフィルタ、サブトラクション（減算）、SUV換算、RGB/BW変換、セグメンテーションオーバーレイ保持。 |

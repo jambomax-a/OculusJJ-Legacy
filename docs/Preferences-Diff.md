@@ -4,6 +4,7 @@
 > 対象: `src/main/java/com/oculus/jj/ui/PreferencesController.java` の全15ペイン
 > 基準: HOROS 20240407 Preferences 実機スクリーンショット（ユーザー提供、15画面）
 > 目的: HOROS準拠への移植実装の差分管理。実装順 = Phase 1 → 2 → 3。
+> 更新: 2026-12-23 — 日本語環境設定ナビゲーションの誤表記 `CD/DVDかいみみん` を `CD/DVD焼録` に修正。
 
 凡例:
 - `NEW` = 未実装（追加が必要）
