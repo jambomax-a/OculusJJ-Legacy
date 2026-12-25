@@ -57,7 +57,7 @@ public class SplashWindow extends JWindow {
         subtitleLabel.setForeground(new Color(120, 210, 235));
         subtitleLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
 
-        JLabel versionLabel = new JLabel("Version 1.0.0");
+        JLabel versionLabel = new JLabel("Version 0.8.4");
         versionLabel.setFont(new Font("SansSerif", Font.PLAIN, 11));
         versionLabel.setForeground(new Color(145, 165, 185));
         versionLabel.setAlignmentX(Component.LEFT_ALIGNMENT);

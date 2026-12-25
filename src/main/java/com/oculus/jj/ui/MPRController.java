@@ -676,7 +676,8 @@ public class MPRController extends JFrame {
             shadingGroup.add(lblDiffuse); shadingGroup.add(dif[0]);
 
             // HOROS-20240407準拠: WL/WW preset panel header for MPR
-            JLabel lblWLWW = new JLabel(LanguageManager.get("vr.group.wlww"), JLabel.LEFT);
+            JLabel lblWLWW = new JLabel(
+                    LanguageManager.get("vr_group_wlww", "WL/WW & CLUT & Opacity"), JLabel.LEFT);
             lblWLWW.setFont(new Font("SansSerif", Font.BOLD, 9));
 
             orthoTools.add(shadingGroup);

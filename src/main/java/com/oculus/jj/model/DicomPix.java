@@ -69,8 +69,8 @@ public class DicomPix {
     private boolean isGrayscale = true;
 
     // Window Level/Width
-    private float windowLevel = 0.0f;
-    private float windowWidth = 0.0f;
+    private volatile float windowLevel = 0.0f;
+    private volatile float windowWidth = 0.0f;
     private float defaultWL = 0.0f;
     private float defaultWW = 0.0f;
     private int[] voiLUTData;
@@ -1081,9 +1081,11 @@ public class DicomPix {
             this.windowWidth = 1.0f;
         }
 
-        // デフォルトとして保存
-        this.defaultWW = this.windowWidth;
-        this.defaultWL = this.windowLevel;
+        // デフォルトとして保存（未設定の場合のみ保存し、Full dynamic で元値を上書きしない）
+        if (this.defaultWW <= 0.0f) {
+            this.defaultWW = this.windowWidth;
+            this.defaultWL = this.windowLevel;
+        }
 
         // // System.out.println(String.format(
         // // "[DEBUG] computeBestFit() - Absolute Min: %.1f, Max: %.1f -> WL: %.1f, WW:

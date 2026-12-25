@@ -84,10 +84,10 @@ Horos (Objective-C) のクラス構造・メソッド名を可能な限り対応
 | :--- | :--- | :--- | :--- |
 | **2Dビューワーウィンドウ** | **`ViewerController.m`** | **`ui/ViewerController.java`** | 2Dビューアのフレーム管理、シリーズ切り替え、ウィンドウタイリング、3D/MPR起動。`DicomImage.cachedDicomPix` を再利用し、全スライス先読みを現在スライス前後12枚に限定。サムネイル一覧は専用スレッド構築＋`Series.thumbnail` キャッシュ永続化、`ThumbnailsListPanel` と連動した軽量ハイライト同期を実施。 |
 | **ハンギングプロトコル** | `WindowLayoutManager.m`<br>`BrowserController.m` | **`ui/HangingProtocolManager.java`** | モダリティ・検査名に応じた画面分割（WindowsTiling / ImageTiling）、Series並び替え、過去検査比較（Comparative Studies / `previousSeriesMode`）の自動割り当て。 |
-| **2D画像キャンバス** | **`DCMView.m`** | **`ui/DCMView.java`** | **描画・マウス操作の核**。WL/WW調整、Zoom/Pan/回転、1ビュー内グリッド表示（ImageTiling）、ROI描画・操作、クロスリファレンス線・Overflow Lines、オーバーレイ表示、ビューア間同期。シリーズ跨ぎスクロール（`scrollThroughSeriesMode`）は Horos 準拠で既定 `CR/MG/RF/DR/DX/OT` のみ有効（`CT/MR` 等は境界停止）。 |
+| **2D画像キャンバス** | **`DCMView.m`** | **`ui/DCMView.java`** | **描画・マウス操作の核**。WL/WW調整、Zoom/Pan/回転、1ビュー内グリッド表示（ImageTiling）、ROI描画・操作、クロスリファレンス線・Overflow Lines、オーバーレイ表示、ビューア間同期。シリーズ内 WL/WW 伝播（`copySettingsInSeries`）は Horos 準拠で既定 `true`（`viewers.noPropagateInSeriesMode` により既定で `CR/DR/DX/RF/XA` を除外）、ビューレベル `curWL`/`curWW` を負の WL 含め全スライスと ImageTiling 可視タイルへ反映し、ビューア間同期では `dontPropagateWLWW` とモダリティ境界を尊重。シリーズ跨ぎスクロール（`scrollThroughSeriesMode`）は Horos 準拠で既定 `CR/MG/RF/DR/DX/OT` のみ有効（`CT/MR` 等は境界停止）。 |
 | **1スライス画素モデル** | **`DCMPix.m`** | **`model/DicomPix.java`** | **ピクセル演算の核**。16bit/float画素保持、WL/WW LUT変換、CLUT適用、3x3/5x5畳み込みフィルタ、サブトラクション（減算）、SUV換算、RGB/BW変換、セグメンテーションオーバーレイ保持。 |
 | **ROI（関心領域・計測）** | **`ROI.m`** | **`model/ROI.java`** | 距離・角度・矩形・楕円・ポリゴン・ペンシル・ブラシROI。モルフォロジー膨張/収縮（Dilate/Erode）、グループ化、スライス間伝播・欠損補間、Undo/Redo (`AnnotationUndoManager`)。獣医心臓ROIとしてVHS（T4基準の長軸・短軸）／VLAS／M-VLAS（左房背側ドーム）にも対応し、六点・四点・五点のガイド付き入力と実寸換算表示を提供。 |
-| 2Dビューアツールバー | `ViewerController` Toolbar | `ui/ToolbarPanel.java`<br>`ui/ToolbarPanelController.java` | 2Dビューア上部のツール切替、WL/WWプリセット、CLUT、Fusion、Shutter等。 |
+| 2Dビューアツールバー | `ViewerController` Toolbar | `ui/ToolbarPanel.java`<br>`ui/ToolbarPanelController.java` | 2Dビューア上部のツール切替、Horos 準拠 WL/WW プリセットドロップダウン（`デフォルト WL & WW` / `全動的最適化` / `その他` / CT プリセット、`DCMView` と双方向連動）、CLUT、Fusion、Shutter等。 |
 | 画像フュージョン | Fusion Blending | `model/FusionImageProcessor.java`<br>`ui/FusionControlsPanel.java` | PET-CT / MRI-CT 等の重ね合わせ（ブレンド率調整・フラット化焼き込み）。 |
 | ナビゲーター / 3D位置 | `NavigatorWindowController`<br>`ThreeDPositionController` | `ui/NavigatorWindow.java`<br>`ui/NavigatorPanel.java`<br>`ui/ThreeDPositionWindow.java` | 全スライスのサムネイルストリップ表示・ジャンプ、および3D座標同期パネル。 |
 

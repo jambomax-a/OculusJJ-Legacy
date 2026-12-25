@@ -47,7 +47,7 @@ public class AboutDialog extends JDialog {
         main.add(titleRow);
         main.add(Box.createVerticalStrut(10));
 
-        JLabel versionLabel = new JLabel("Version 1.0.0", SwingConstants.CENTER);
+        JLabel versionLabel = new JLabel("Version 0.8.4", SwingConstants.CENTER);
         versionLabel.setFont(new Font("SansSerif", Font.PLAIN, 13));
         versionLabel.setForeground(Color.GRAY);
         main.add(versionLabel);

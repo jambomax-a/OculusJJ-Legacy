@@ -1013,7 +1013,8 @@ public class Viewer3DController extends JFrame {
 
         // 2. WL/WW & CLUT & Opacity
         JPanel contentWLWW = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
-        JPanel groupWLWW = createToolbarGroup(com.oculus.jj.utils.LanguageManager.get("vr.group.wlww"), contentWLWW);
+        JPanel groupWLWW = createToolbarGroup(
+                LanguageManager.get("vr_group_wlww", "WL/WW & CLUT & Opacity"), contentWLWW);
 
         JPanel gridLeft = new JPanel(new GridLayout(3, 2, 2, 2));
         gridLeft.setOpaque(false);
@@ -1021,48 +1022,55 @@ public class Viewer3DController extends JFrame {
         JLabel lblWL = new JLabel(LanguageManager.get("v3d.wlww", "WL/WW:"), JLabel.RIGHT);
         lblWL.setFont(new Font("SansSerif", Font.PLAIN, 10));
         JComboBox<String> cbWL = new JComboBox<>(new String[] {
-                LanguageManager.get("vr.wlww.other"),
-                "Default WL & WW",
-                "Full dynamic",
+                LanguageManager.get("vr_wlww_other", "Other"),
+                LanguageManager.get("vr_wlww_defaultWLWW", "Default WL & WW"),
+                LanguageManager.get("vr_wlww_fullDynamic", "Full dynamic"),
                 "----------------",
-                "1 - CT - Abdomen",
-                "2 - CT - Bone",
-                "3 - CT - Brain",
-                "4 - CT - Pulmonary",
-                "5 - VR - Endoscopy",
+                LanguageManager.get("vr_wlww_ctAbdomen", "1 - CT - Abdomen"),
+                LanguageManager.get("vr_wlww_ctBone", "2 - CT - Bone"),
+                LanguageManager.get("vr_wlww_ctBrain", "3 - CT - Brain"),
+                LanguageManager.get("vr_wlww_ctPulmonary", "4 - CT - Pulmonary"),
+                LanguageManager.get("vr_wlww_vrEndoscopy", "5 - VR - Endoscopy"),
                 "----------------",
-                "Add Current WL/WW",
-                "Set WL/WW Manually"
+                LanguageManager.get("wlww_add_current", "Add Current WL/WW"),
+                LanguageManager.get("wlww_set_manual", "Set WL/WW Manually")
         });
         cbWL.setFont(new Font("SansSerif", Font.PLAIN, 10));
         cbWL.setFocusable(false);
-        cbWL.setSelectedItem("Other");
+        cbWL.setSelectedIndex(0);
         cbWL.addActionListener(e -> {
-            String item = (String) cbWL.getSelectedItem();
-            if (item == null || item.startsWith("-"))
-                return;
-
-            if ("Default WL & WW".equals(item)) {
-                windowLevel = 50;
-                windowWidth = 350;
-            } else if ("Full dynamic".equals(item)) {
-                windowLevel = 1024;
-                windowWidth = 4096;
-            } else if (item.contains("Abdomen")) {
-                windowLevel = 60;
-                windowWidth = 400;
-            } else if (item.contains("Bone")) {
-                windowLevel = 300;
-                windowWidth = 1500;
-            } else if (item.contains("Brain")) {
-                windowLevel = 40;
-                windowWidth = 80;
-            } else if (item.contains("Pulmonary")) {
-                windowLevel = -600;
-                windowWidth = 1500;
-            } else if (item.contains(LanguageManager.get("vr.perspective.endoscopy"))) {
-                windowLevel = -200;
-                windowWidth = 1000;
+            int idx = cbWL.getSelectedIndex();
+            switch (idx) {
+                case 1: // Default WL & WW
+                    windowLevel = 50;
+                    windowWidth = 350;
+                    break;
+                case 2: // Full dynamic
+                    windowLevel = 1024;
+                    windowWidth = 4096;
+                    break;
+                case 4: // 1 - CT - Abdomen
+                    windowLevel = 60;
+                    windowWidth = 400;
+                    break;
+                case 5: // 2 - CT - Bone
+                    windowLevel = 300;
+                    windowWidth = 1500;
+                    break;
+                case 6: // 3 - CT - Brain
+                    windowLevel = 40;
+                    windowWidth = 80;
+                    break;
+                case 7: // 4 - CT - Pulmonary
+                    windowLevel = -600;
+                    windowWidth = 1500;
+                    break;
+                case 8: // 5 - VR - Endoscopy
+                    windowLevel = -200;
+                    windowWidth = 1000;
+                    break;
+                default:
+                    return;
             }
             if (glViewer != null) {
                 glViewer.setWindowLevel(windowLevel, windowWidth);

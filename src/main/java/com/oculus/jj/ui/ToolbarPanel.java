@@ -23,6 +23,27 @@ public class ToolbarPanel extends JFrame {
         return viewer;
     }
     private JToolBar toolbar;
+    private JComboBox<WLWWPresetItem> wlwwCombo;
+    private boolean updatingWLWWCombo = false;
+
+    static final class WLWWPresetItem {
+        final String id;
+        final String label;
+        final Float wl;
+        final Float ww;
+
+        WLWWPresetItem(String id, String label, Float wl, Float ww) {
+            this.id = id;
+            this.label = label;
+            this.wl = wl;
+            this.ww = ww;
+        }
+
+        @Override
+        public String toString() {
+            return label;
+        }
+    }
 
     public ToolbarPanel(ViewerController viewer) {
         super("Toolbar");
@@ -90,6 +111,7 @@ public class ToolbarPanel extends JFrame {
         addToolButton(toolbar, "btn_select", "tt.btn_select", () -> DCMView.currentTool = DCMView.ToolMode.tPlain);
         addToolButton(toolbar, "btn_curved", "tt.btn_curved", () -> DCMView.currentTool = DCMView.ToolMode.tCurvedROI);
         addToolButton(toolbar, "btn_wlww", "tt.btn_wlww", () -> DCMView.currentTool = DCMView.ToolMode.tWLWW);
+        addWLWWPresetCombo(toolbar);
         addToolButton(toolbar, "btn_zoom", "tt.btn_zoom", () -> DCMView.currentTool = DCMView.ToolMode.tZoom);
 
         toolbar.addSeparator();
@@ -185,6 +207,103 @@ public class ToolbarPanel extends JFrame {
     private void addToolButton(JToolBar bar, String labelKey, String tooltipKey, Runnable action) {
         JButton btn = createToolButton(labelKey, tooltipKey, action);
         bar.add(btn);
+    }
+
+    private void addWLWWPresetCombo(JToolBar bar) {
+        WLWWPresetItem[] items = new WLWWPresetItem[] {
+                new WLWWPresetItem("default", LanguageManager.get("wlww_default", "Default WL & WW"), null, null),
+                new WLWWPresetItem("full_dynamic", LanguageManager.get("wlww_full_dynamic", "Full dynamic"), null, null),
+                new WLWWPresetItem("other", LanguageManager.get("wlww_other", "Other"), null, null),
+                new WLWWPresetItem("abdomen", LanguageManager.get("wlww_abdomen", "1 - CT - Abdomen"), 60f, 400f),
+                new WLWWPresetItem("bone", LanguageManager.get("wlww_bone", "2 - CT - Bone"), 300f, 1500f),
+                new WLWWPresetItem("brain", LanguageManager.get("wlww_brain", "3 - CT - Brain"), 40f, 80f),
+                new WLWWPresetItem("pulmonary", LanguageManager.get("wlww_pulmonary", "4 - CT - Pulmonary"), -600f, 1500f),
+                new WLWWPresetItem("liver", LanguageManager.get("wlww_liver", "5 - CT - Liver"), 40f, 150f),
+                new WLWWPresetItem("mediastinum", LanguageManager.get("wlww_mediastinum", "6 - CT - Mediastinum"), 40f, 350f),
+                new WLWWPresetItem("soft_tissue", LanguageManager.get("wlww_soft_tissue", "7 - CT - Soft Tissue"), 40f, 400f)
+        };
+        wlwwCombo = new JComboBox<>(items);
+        wlwwCombo.setFont(UIStyle.MAIN_FONT);
+        wlwwCombo.setFocusable(false);
+        wlwwCombo.setToolTipText(LanguageManager.get("tt.wlww_preset",
+                "Select WL/WW Preset (choose Default WL & WW to reset)"));
+        wlwwCombo.setPreferredSize(new Dimension(170, 26));
+        wlwwCombo.setMaximumSize(new Dimension(190, 28));
+        wlwwCombo.setMinimumSize(new Dimension(130, 24));
+
+        wlwwCombo.addActionListener(e -> {
+            if (updatingWLWWCombo) {
+                return;
+            }
+            Object selected = wlwwCombo.getSelectedItem();
+            if (!(selected instanceof WLWWPresetItem)) {
+                return;
+            }
+            WLWWPresetItem item = (WLWWPresetItem) selected;
+            DCMView view = (viewer != null) ? viewer.getImageView() : null;
+            if (view == null && BrowserController.currentBrowser() != null) {
+                view = BrowserController.currentBrowser().getActiveDCMViewForEdit();
+            }
+            if (view == null) {
+                return;
+            }
+            if (!view.isKeyView()) {
+                view.becomeFirstResponder();
+            }
+            switch (item.id) {
+                case "default":
+                    view.resetWLWW();
+                    break;
+                case "full_dynamic":
+                    view.applyFullDynamicWLWW();
+                    break;
+                case "other":
+                    break;
+                default:
+                    if (item.wl != null && item.ww != null) {
+                        view.setWLWW(item.wl, item.ww, true, item.id);
+                    }
+                    break;
+            }
+        });
+
+        DCMView initialView = (viewer != null) ? viewer.getImageView() : null;
+        if (initialView != null) {
+            updateWLWWSelection(initialView.getActiveWLWWPresetId());
+        }
+        bar.add(wlwwCombo);
+    }
+
+    public void updateWLWWSelection(String presetId) {
+        if (wlwwCombo == null) {
+            return;
+        }
+        String target = (presetId == null || presetId.trim().isEmpty()) ? "other" : presetId;
+        WLWWPresetItem match = null;
+        WLWWPresetItem fallback = null;
+        ComboBoxModel<WLWWPresetItem> model = wlwwCombo.getModel();
+        for (int i = 0; i < model.getSize(); i++) {
+            WLWWPresetItem item = model.getElementAt(i);
+            if (target.equals(item.id)) {
+                match = item;
+                break;
+            }
+            if ("other".equals(item.id)) {
+                fallback = item;
+            }
+        }
+        if (match == null) {
+            match = fallback;
+        }
+        if (match == null || match == wlwwCombo.getSelectedItem()) {
+            return;
+        }
+        updatingWLWWCombo = true;
+        try {
+            wlwwCombo.setSelectedItem(match);
+        } finally {
+            updatingWLWWCombo = false;
+        }
     }
 
     public int getFixedHeight() { return FIXED_HEIGHT; }

@@ -128,6 +128,11 @@ public class DCMView extends JPanel {
 
     // --- 背景読み込み管理 ---
     private Thread backgroundLoadThread;
+    private final java.util.concurrent.atomic.AtomicLong loadGeneration = new java.util.concurrent.atomic.AtomicLong(0);
+
+    // 未読込スライスへのスクロール時に暗転を防ぐため、直前に描画した画像を保持する
+    private transient java.awt.image.BufferedImage lastRenderedImage = null;
+    private transient float lastRenderedPixelRatio = 1.0f;
 
     // HOROS-20240407準拠: BrowserControllerへの参照は不要
     // HOROS-20240407準拠: DCMView.m - BrowserController.currentBrowserを使用
@@ -213,12 +218,34 @@ public class DCMView extends JPanel {
     // falseの場合、他ビューアへのWL/WW・スケール・回転の伝播を停止
     public static boolean propagateSettings = true;
 
-    // HOROS-20240407準拠: COPYSETTINGSINSERIES (Viewers→2D"Propagate Settings in Current Series")
-    // trueの場合、スライス切替時にビューレベルのWL/WW・スケール・回転・flipを継続適用 (デフォルト値にリセットされない)
-    public static boolean copySettingsInSeries = false;
+    // HOROS-20240407準拠: "Don't Propagate WL&WW Between Series"
+    public static boolean dontPropagateWLWW = false;
 
-    // NOTE: copySettingsInSeries によるスライス切替時設定の継続適用は setIndex() 内で
-    // (oldWL/oldWW を new pix に再適用する形で) 行われる。
+    // HOROS-20240407準拠: COPYSETTINGSINSERIES (Viewers→2D"Propagate Settings in Current Series")
+    // 既定は true (DCMView.m:6486)。CR/DR/DX/RF/XA はモダリティ設定で既定除外 (DefaultsOsiriX.m:1237-1241)。
+    public static boolean copySettingsInSeries = true;
+
+    // ビュー単位のオーバーライド (switchCopySettingsInSeries でシリーズ単位トグル時に使用)
+    private Boolean copySettingsInSeriesOverride = null;
+
+    // HOROS-20240407準拠: DCMView.m curWL / curWW (ビューレベルWL/WW状態)
+    protected float curWL = 0f;
+    protected float curWW = 0f;
+    protected boolean hasCustomWLWW = false;
+    protected String activeWLWWPresetId = "default";
+
+    // ImageTiling 時の非同期タイル読み込み重複抑止
+    private final java.util.Set<DicomPix> loadingTilePix = java.util.Collections.synchronizedSet(
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+    private static final java.util.concurrent.ExecutorService tileLoadExecutor =
+            java.util.concurrent.Executors.newFixedThreadPool(2, r -> {
+                Thread t = new Thread(r, "OculusJJ-TileLoader");
+                t.setDaemon(true);
+                return t;
+            });
+
+    // NOTE: copySettingsInSeries によるスライス切替時設定の継続適用は setIndex() / drawImageTiling() 内で
+    // (curWL/curWW を対象 pix に再適用する形で) 行われる。
     public static boolean gDontListenToSyncMessage = false;
 
     // HOROS-20240407準拠: DCMView.m 6931行目 - avoidRecursiveSync
@@ -799,14 +826,7 @@ public class DCMView extends JPanel {
                         newWW = 1;
 
                     if (curDCM != null) {
-                        curDCM.setWindowLevelWidth(newWL, newWW);
-
-                        // 画像が更新されたので再描画
-                        repaint();
-
-                        // 同期が必要な場合 (Propagate Settings Between Series が有効時のみ)
-                        if (propagateSettings)
-                            sendSyncMessageWLWW(newWL, newWW);
+                        setWLWW(newWL, newWW);
                     }
                 }
             }
@@ -1164,9 +1184,7 @@ public class DCMView extends JPanel {
                 // --- 2. WL/WWリセット (ROI作成中・選択中でない場合のダブルクリック) ---
                 if (e.getClickCount() == 2 && newRoi == null && selectedRoi == null) {
                     if (curDCM != null) {
-                        curDCM.resetWLWW();
-                        sendSyncMessageWLWW(curDCM.getWindowLevel(), curDCM.getWindowWidth());
-                        repaint();
+                        resetWLWW();
                     }
                     return;
                 }
@@ -1514,6 +1532,17 @@ public class DCMView extends JPanel {
             // self.curDCM = [dcmPixList objectAtIndex: curImage];
             this.curDCM = this.dcmPixList.get(this.curImage);
 
+            // シリーズ切替/リセット時はビューレベルWL/WW状態を初期化
+            this.lastRenderedImage = null;
+            this.lastRenderedPixelRatio = 1.0f;
+            this.loadGeneration.incrementAndGet();
+            this.hasCustomWLWW = false;
+            this.activeWLWWPresetId = "default";
+            this.copySettingsInSeriesOverride = null;
+            this.curWL = this.curDCM != null ? this.curDCM.getWindowLevel() : 0f;
+            this.curWW = this.curDCM != null ? this.curDCM.getWindowWidth() : 0f;
+            notifyToolbarWLWWChanged();
+
             // HOROS-20240407準拠: ROIリストを同期する
             if (this.curDCM != null) {
                 this.curRoiList = this.curDCM.getROIs();
@@ -1599,6 +1628,8 @@ public class DCMView extends JPanel {
                     // curImage = index;
                     // if( curImage >= [dcmPixList count]) curImage = (long)[dcmPixList count] -1;
                     // if( curImage < 0) curImage = 0;
+                    int prevImage = this.curImage;
+                    int delta = (prevImage >= 0) ? (index - prevImage) : 1;
                     this.curImage = (short) index;
                     if (this.curImage >= this.dcmPixList.size()) {
                         this.curImage = (short) (this.dcmPixList.size() - 1);
@@ -1610,16 +1641,7 @@ public class DCMView extends JPanel {
                     // HOROS-20240407準拠: DCMView.m 2562行目
                     // self.curDCM = [dcmPixList objectAtIndex:curImage];
                     if (this.curImage >= 0 && this.curImage < this.dcmPixList.size()) {
-                        DicomPix oldCurDCM = this.curDCM;
-                        final float oldWL = oldCurDCM != null ? oldCurDCM.getWindowLevel() : 0f;
-                        final float oldWW = oldCurDCM != null ? oldCurDCM.getWindowWidth() : 0f;
                         this.curDCM = this.dcmPixList.get(this.curImage);
-
-                        // HOROS-20240407準拠: DCMView.m 1717/1742 (COPYSETTINGSINSERIES)
-                        // スライス切替時にビューレベル設定を継続適用する
-                        if (copySettingsInSeries && this.curDCM != null && oldWL > 0 && oldWW > 0) {
-                            this.curDCM.setWindowLevelWidth(oldWL, oldWW);
-                        }
 
                         // プレビュー表示などでpixelsがnullの場合、ファイルリストから遅延生成する
                         if (this.curDCM == null && this.dcmFilesList != null
@@ -1631,63 +1653,82 @@ public class DCMView extends JPanel {
                             }
                         }
 
+                        // HOROS-20240407準拠: DCMView.m 2592-2615 (COPYSETTINGSINSERIES)
+                        // スライス切替時にビューレベルWL/WW設定を継続適用する (負のWL値にも対応)
+                        if (shouldCopySettingsInSeries() && this.hasCustomWLWW && this.curDCM != null
+                                && Float.isFinite(this.curWL) && this.curWW > 0) {
+                            if (this.curDCM.getWindowLevel() != this.curWL
+                                    || this.curDCM.getWindowWidth() != this.curWW) {
+                                this.curDCM.setWindowLevelWidth(this.curWL, this.curWW);
+                            }
+                        } else if (this.curDCM != null && !shouldCopySettingsInSeries()) {
+                            this.curWL = this.curDCM.getWindowLevel();
+                            this.curWW = this.curDCM.getWindowWidth();
+                            boolean modified = this.curDCM.getWindowLevel() != this.curDCM.getSavedWL()
+                                    || this.curDCM.getWindowWidth() != this.curDCM.getSavedWW();
+                            this.activeWLWWPresetId = findWLWWPresetId(this.curWL, this.curWW, this.curDCM, modified);
+                        }
+
                         // HOROS-20240407準拠: [self.curDCM CheckLoad];
                         // 優先的に画像をロードする
                         if (this.curDCM != null && this.curDCM.getBufferedImageNoLoad() == null) {
                             DicomPix pixToLoad = this.curDCM;
-                            // // System.out.println(
-                            // // "[DEBUG] DCMView.setIndex() - launching background load for image " +
-                            // index);
+                            final long gen = loadGeneration.incrementAndGet();
 
-                            // 既存のスレッドがあれば停止
+                            // 既存のスレッドに中断を通知する (EDTをブロックしないため join はしない)
                             if (backgroundLoadThread != null && backgroundLoadThread.isAlive()) {
                                 backgroundLoadThread.interrupt();
-                                try {
-                                    // 少し待機して中断を確認
-                                    backgroundLoadThread.join(10);
-                                } catch (InterruptedException e) {
-                                    Thread.currentThread().interrupt();
-                                }
                             }
 
                             backgroundLoadThread = new Thread(() -> {
                                 try {
-                                    if (Thread.currentThread().isInterrupted())
+                                    if (gen != loadGeneration.get() || Thread.currentThread().isInterrupted())
                                         return;
 
                                     pixToLoad.loadImage();
 
                                     applyAutomaticSUVConversion(pixToLoad);
 
-                                    if (Thread.currentThread().isInterrupted())
+                                    // ロード完了後にもビューレベルWL/WWを再適用し、古い既定値での描画を防ぐ
+                                    if (shouldCopySettingsInSeries() && this.hasCustomWLWW
+                                            && Float.isFinite(this.curWL) && this.curWW > 0) {
+                                        if (pixToLoad.getWindowLevel() != this.curWL
+                                                || pixToLoad.getWindowWidth() != this.curWW) {
+                                            pixToLoad.setWindowLevelWidth(this.curWL, this.curWW);
+                                        }
+                                    }
+
+                                    if (gen != loadGeneration.get() || Thread.currentThread().isInterrupted())
                                         return;
 
                                     if (pixToLoad.getBufferedImageNoLoad() != null) {
                                         // ロード完了後に再描画
-                                        SwingUtilities.invokeLater(() -> repaint());
+                                        SwingUtilities.invokeLater(this::repaint);
                                     }
                                 } catch (Exception e) {
                                     if (!(e instanceof InterruptedException)) {
-                                        // // System.err.println(
-                                        // // "[ERROR] DCMView background load exception for image " + index);
                                         e.printStackTrace();
                                     }
                                 }
                             });
                             backgroundLoadThread.setName("DCMView-Load-" + index);
-                            // ユーザーが停止している時は高く、移動中は低めにしたいが、
-                            // 今は「最新の1つ」だけが走るように制御したので NORM で良い
                             backgroundLoadThread.setPriority(Thread.NORM_PRIORITY);
                             backgroundLoadThread.start();
                         } else if (this.curDCM != null) {
                             applyAutomaticSUVConversion(this.curDCM);
-                            // // System.out.println(
-                            // // "[DEBUG] DCMView.setIndex() - image already loaded or null
-                            // (pixToLoad.getBufferedImageNoLoad()="
-                            // // + (this.curDCM != null ? this.curDCM.getBufferedImageNoLoad()
-                            // // : "pix-is-null")
-                            // // + ")");
                         }
+
+                        // スクロール方向に合わせたスライディングウィンドウ先読みを起動し暗転を防止
+                        ViewerController ownerVc = getController();
+                        if (ownerVc != null) {
+                            ownerVc.prefetchAround(this.curImage, delta);
+                        }
+
+                        if (imageTilingEnabled && shouldCopySettingsInSeries() && hasCustomWLWW
+                                && Float.isFinite(curWL) && curWW > 0) {
+                            syncVisibleTiledSlicesWLWW();
+                        }
+                        notifyToolbarWLWWChanged();
 
                         // HOROS-20240407準拠: curRoiList = [curDCM annotations];
                         // 画像ごとに独立して保持するため、DicomPixから取得する
@@ -2149,6 +2190,226 @@ public class DCMView extends JPanel {
     }
 
     /**
+     * HOROS-20240407準拠: DefaultsOsiriX.m 1237-1241行目
+     * 既定でシリーズ内WL/WW伝播 (COPYSETTINGSINSERIES) を無効にするモダリティ
+     */
+    static boolean isDefaultNoPropagateInSeriesModality(String modality) {
+        switch (modality) {
+            case "CR":
+            case "DR":
+            case "DX":
+            case "RF":
+            case "XA":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * HOROS-20240407準拠: DCMView.m noPropagateSettingsInSeriesForModality:
+     * mode 0 = Modalities (既定: CR/DR/DX/RF/XA は伝播無効、CT/MR 等は有効)
+     * mode 1 = All (全モダリティでシリーズ内伝播を無効)
+     * mode 2 = None (全モダリティでシリーズ内伝播を有効)
+     */
+    static boolean shouldCopySettingsInSeriesForModality(String modalities, int mode) {
+        if (mode == 1) {
+            return false;
+        }
+        if (mode == 2) {
+            return true;
+        }
+        if (modalities == null || modalities.trim().isEmpty()) {
+            return true;
+        }
+        for (String raw : modalities.split("[\\\\,]")) {
+            String m = raw.trim().toUpperCase(java.util.Locale.ROOT);
+            if (m.isEmpty()) {
+                continue;
+            }
+            if (com.oculus.jj.config.AppPreferences.getBool(
+                    "viewers.noPropagateInSeriesFor." + m, isDefaultNoPropagateInSeriesModality(m))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public Boolean getCopySettingsInSeriesOverride() {
+        return copySettingsInSeriesOverride;
+    }
+
+    public void setCopySettingsInSeriesOverride(Boolean override) {
+        this.copySettingsInSeriesOverride = override;
+    }
+
+    public boolean shouldCopySettingsInSeries() {
+        if (copySettingsInSeriesOverride != null) {
+            return copySettingsInSeriesOverride;
+        }
+        if (!copySettingsInSeries) {
+            return false;
+        }
+        int mode = com.oculus.jj.config.AppPreferences.getInt("viewers.noPropagateInSeriesMode", 0);
+        String modality = (curDCM != null) ? curDCM.getModality() : null;
+        if ((modality == null || modality.trim().isEmpty()) && curDCM != null
+                && curDCM.getImageObj() != null && curDCM.getImageObj().getSeries() != null) {
+            modality = curDCM.getImageObj().getSeries().getModality();
+        }
+        return shouldCopySettingsInSeriesForModality(modality, mode);
+    }
+
+    public float getCurWL() {
+        return curWL;
+    }
+
+    public float getCurWW() {
+        return curWW;
+    }
+
+    public boolean hasCustomWLWW() {
+        return hasCustomWLWW;
+    }
+
+    public String getActiveWLWWPresetId() {
+        return activeWLWWPresetId;
+    }
+
+    /**
+     * HOROS-20240407準拠: DCMView.m findWLWWPreset:
+     * 現在の WL/WW 値に一致するプリセットIDを返す。一致しない場合は "other"。
+     */
+    public static String findWLWWPresetId(float wl, float ww, DicomPix pix, boolean hasCustomWLWW) {
+        if (!hasCustomWLWW) {
+            return "default";
+        }
+        if (pix != null && pix.getSavedWW() > 0
+                && Math.abs(wl - pix.getSavedWL()) < 0.01f
+                && Math.abs(ww - pix.getSavedWW()) < 0.01f) {
+            return "default";
+        }
+        if (Math.abs(wl - 60f) < 0.01f && Math.abs(ww - 400f) < 0.01f) return "abdomen";
+        if (Math.abs(wl - 300f) < 0.01f && Math.abs(ww - 1500f) < 0.01f) return "bone";
+        if (Math.abs(wl - 40f) < 0.01f && Math.abs(ww - 80f) < 0.01f) return "brain";
+        if (Math.abs(wl - (-600f)) < 0.01f && Math.abs(ww - 1500f) < 0.01f) return "pulmonary";
+        if (Math.abs(wl - 40f) < 0.01f && Math.abs(ww - 150f) < 0.01f) return "liver";
+        if (Math.abs(wl - 40f) < 0.01f && Math.abs(ww - 350f) < 0.01f) return "mediastinum";
+        if (Math.abs(wl - 40f) < 0.01f && Math.abs(ww - 400f) < 0.01f) return "soft_tissue";
+        return "other";
+    }
+
+    public void setWLWW(float wl, float ww) {
+        setWLWW(wl, ww, true, null);
+    }
+
+    public void setWLWW(float wl, float ww, boolean sendSync) {
+        setWLWW(wl, ww, sendSync, null);
+    }
+
+    void setWLWW(float wl, float ww, boolean sendSync, String explicitPresetId) {
+        if (curDCM == null) {
+            return;
+        }
+        if (ww < 1.0f) {
+            ww = 1.0f;
+        }
+        curDCM.setWindowLevelWidth(wl, ww);
+        this.curWL = curDCM.getWindowLevel();
+        this.curWW = curDCM.getWindowWidth();
+        this.hasCustomWLWW = true;
+        this.activeWLWWPresetId = (explicitPresetId != null)
+                ? explicitPresetId
+                : findWLWWPresetId(this.curWL, this.curWW, curDCM, true);
+        if (shouldCopySettingsInSeries()) {
+            syncVisibleTiledSlicesWLWW();
+        }
+        repaint();
+        notifyToolbarWLWWChanged();
+        if (sendSync) {
+            sendSyncMessageWLWW(this.curWL, this.curWW, false);
+        }
+    }
+
+    public void resetWLWW() {
+        resetWLWW(true);
+    }
+
+    public void resetWLWW(boolean sendSync) {
+        this.hasCustomWLWW = false;
+        this.activeWLWWPresetId = "default";
+        if (shouldCopySettingsInSeries() && dcmPixList != null) {
+            for (DicomPix pix : dcmPixList) {
+                if (pix != null && pix != curDCM) {
+                    if (pix.getWindowLevel() != pix.getSavedWL()
+                            || pix.getWindowWidth() != pix.getSavedWW()) {
+                        pix.resetWLWW();
+                    }
+                }
+            }
+        }
+        if (curDCM != null) {
+            curDCM.resetWLWW();
+            this.curWL = curDCM.getWindowLevel();
+            this.curWW = curDCM.getWindowWidth();
+        }
+        repaint();
+        notifyToolbarWLWWChanged();
+        if (sendSync && curDCM != null) {
+            sendSyncMessageWLWW(this.curWL, this.curWW, true);
+        }
+    }
+
+    public void applyFullDynamicWLWW() {
+        if (curDCM == null) {
+            return;
+        }
+        curDCM.setWindowLevelWidth(0, 0);
+        this.curWL = curDCM.getWindowLevel();
+        this.curWW = curDCM.getWindowWidth();
+        this.hasCustomWLWW = true;
+        this.activeWLWWPresetId = "full_dynamic";
+        if (shouldCopySettingsInSeries()) {
+            syncVisibleTiledSlicesWLWW();
+        }
+        repaint();
+        notifyToolbarWLWWChanged();
+        sendSyncMessageWLWW(this.curWL, this.curWW, false);
+    }
+
+    void syncVisibleTiledSlicesWLWW() {
+        if (!imageTilingEnabled || dcmPixList == null || dcmPixList.size() <= 1
+                || !hasCustomWLWW || !Float.isFinite(curWL) || curWW <= 0) {
+            return;
+        }
+        int listSize = dcmPixList.size();
+        int totalCells = Math.min(Math.max(1, imageRows * imageCols), listSize);
+        int startIdx = Math.max(0, curImage);
+        for (int i = 0; i < totalCells; i++) {
+            int idx = (startIdx + i) % listSize;
+            DicomPix pix = dcmPixList.get(idx);
+            if (pix != null && pix != curDCM
+                    && (pix.getWindowLevel() != curWL || pix.getWindowWidth() != curWW)) {
+                pix.setWindowLevelWidth(curWL, curWW);
+            }
+        }
+    }
+
+    void notifyToolbarWLWWChanged() {
+        final String presetId = this.activeWLWWPresetId;
+        Runnable update = () -> {
+            ViewerController vc = getController();
+            if (vc != null && vc.toolbarPanel != null) {
+                vc.toolbarPanel.updateWLWWSelection(presetId);
+            }
+        };
+        if (SwingUtilities.isEventDispatchThread()) {
+            update.run();
+        } else {
+            SwingUtilities.invokeLater(update);
+        }
+    }
+
+    /**
      * HOROS-20240407準拠: DefaultsOsiriX.m 1174-1180行目 / DCMView.m 2669-2680行目
      * mode 0 = Modalities (既定: CR/MG/RF/DR/DX/OT のみ有効、CT/MR等は無効)
      * mode 1 = All (全モダリティで有効)
@@ -2500,13 +2761,25 @@ public class DCMView extends JPanel {
             image = dcPix.getBufferedImageNoLoad();
         }
 
+        boolean usingFallbackImage = false;
+        float pixelRatio = (float) dcPix.getPixelRatio();
+        if (image != null && image.getWidth() > 0 && image.getHeight() > 0) {
+            this.lastRenderedImage = image;
+            this.lastRenderedPixelRatio = pixelRatio;
+        } else if (this.lastRenderedImage != null && this.lastRenderedImage.getWidth() > 0
+                && this.lastRenderedImage.getHeight() > 0) {
+            // 未読込スライスをバックグラウンドでデコード中は直前フレームを維持し、暗転を防ぐ
+            image = this.lastRenderedImage;
+            pixelRatio = this.lastRenderedPixelRatio;
+            usingFallbackImage = true;
+        }
+
         if (image != null) {
             int imageWidth = image.getWidth();
             int imageHeight = image.getHeight();
 
             if (imageWidth > 0 && imageHeight > 0) {
                 // HOROS-20240407準拠: scaleValueとoriginを使用して描画
-                float pixelRatio = (float) dcPix.getPixelRatio();
                 int scaledWidth = (int) (imageWidth * scaleValue);
                 int scaledHeight = (int) (imageHeight * scaleValue * pixelRatio);
 
@@ -2542,46 +2815,48 @@ public class DCMView extends JPanel {
                 // 画像を描画 (反転対応版)
                 g2d.drawImage(image, dx1, dy1, dx2, dy2, sx1, sy1, sx2, sy2, null);
 
-                // --- セグメンテーションオーバーレイ (HOROS Grow Region 2D連動表示) ---
-                if (dcPix.hasSegOverlay()) {
-                    java.awt.image.BufferedImage segImg = dcPix.getSegOverlayImage();
-                    if (segImg != null) {
-                        // メイン画像と同じ座標変換（反転対応）で描画
-                        g2d.drawImage(segImg, dx1, dy1, dx2, dy2,
-                                0, 0, segImg.getWidth(), segImg.getHeight(), null);
-                    }
-                }
-
-                // --- ROIの表示 ---
-                // HOROS-20240407準拠: 座標変換を考慮してROIを描画
-                // ROIを描画する前に、画像スケールとオフセットを考慮したGraphics2D状態を作成
-                Graphics2D roiG2d = (Graphics2D) g2d.create();
-                try {
-                    roiG2d.translate(x, y);
-
-                    // HOROS-20240407準拠: 反転時の座標変換を適用
-                    if (xFlipped) {
-                        roiG2d.translate(scaledWidth, 0);
-                        roiG2d.scale(-1, 1);
-                    }
-                    if (yFlipped) {
-                        roiG2d.translate(0, scaledHeight);
-                        roiG2d.scale(1, -1);
+                if (!usingFallbackImage) {
+                    // --- セグメンテーションオーバーレイ (HOROS Grow Region 2D連動表示) ---
+                    if (dcPix.hasSegOverlay()) {
+                        java.awt.image.BufferedImage segImg = dcPix.getSegOverlayImage();
+                        if (segImg != null) {
+                            // メイン画像と同じ座標変換（反転対応）で描画
+                            g2d.drawImage(segImg, dx1, dy1, dx2, dy2,
+                                    0, 0, segImg.getWidth(), segImg.getHeight(), null);
+                        }
                     }
 
-                    // 基本スケール (画像座標系 0,0 - width,height に変換)
-                    roiG2d.scale(scaleValue, scaleValue * pixelRatio);
+                    // --- ROIの表示 ---
+                    // HOROS-20240407準拠: 座標変換を考慮してROIを描画
+                    // ROIを描画する前に、画像スケールとオフセットを考慮したGraphics2D状態を作成
+                    Graphics2D roiG2d = (Graphics2D) g2d.create();
+                    try {
+                        roiG2d.translate(x, y);
 
-                    // ズームアウト時に線が細くなりすぎないようにストロークを調整
-                    // 画面上で約1.5ピクセル程度に見えるようにする
-                    float baseStrokeWidth = 1.5f / scaleValue;
-                    roiG2d.setStroke(new BasicStroke(baseStrokeWidth));
+                        // HOROS-20240407準拠: 反転時の座標変換を適用
+                        if (xFlipped) {
+                            roiG2d.translate(scaledWidth, 0);
+                            roiG2d.scale(-1, 1);
+                        }
+                        if (yFlipped) {
+                            roiG2d.translate(0, scaledHeight);
+                            roiG2d.scale(1, -1);
+                        }
 
-                    if (is2DViewer()) {
-                        drawROI(roiG2d);
+                        // 基本スケール (画像座標系 0,0 - width,height に変換)
+                        roiG2d.scale(scaleValue, scaleValue * pixelRatio);
+
+                        // ズームアウト時に線が細くなりすぎないようにストロークを調整
+                        // 画面上で約1.5ピクセル程度に見えるようにする
+                        float baseStrokeWidth = 1.5f / scaleValue;
+                        roiG2d.setStroke(new BasicStroke(baseStrokeWidth));
+
+                        if (is2DViewer()) {
+                            drawROI(roiG2d);
+                        }
+                    } finally {
+                        roiG2d.dispose();
                     }
-                } finally {
-                    roiG2d.dispose();
                 }
 
                 // HOROS-20240407準拠: 境界線の描画
@@ -2627,10 +2902,20 @@ public class DCMView extends JPanel {
         int cellWidth = panelWidth / imageCols;
         int cellHeight = panelHeight / imageRows;
 
+        boolean applySeriesWLWW = shouldCopySettingsInSeries() && hasCustomWLWW
+                && Float.isFinite(curWL) && curWW > 0;
+
         for (int r = 0; r < imageRows; r++) {
             for (int c = 0; c < imageCols; c++) {
                 int idx = indices.get(r * imageCols + c);
                 DicomPix pix = dcmPixList.get(idx);
+                if (pix == null) {
+                    continue;
+                }
+
+                if (applySeriesWLWW && (pix.getWindowLevel() != curWL || pix.getWindowWidth() != curWW)) {
+                    pix.setWindowLevelWidth(curWL, curWW);
+                }
 
                 // 各セルの描画領域
                 int cx = c * cellWidth;
@@ -2649,7 +2934,27 @@ public class DCMView extends JPanel {
                 if (image == null) {
                     image = pix.getBufferedImageNoLoad();
                 }
-                if (image == null || image.getWidth() <= 0 || image.getHeight() <= 0) {
+                if (image == null) {
+                    if (loadingTilePix.add(pix)) {
+                        final DicomPix tilePix = pix;
+                        tileLoadExecutor.submit(() -> {
+                            try {
+                                tilePix.loadImage();
+                                if (shouldCopySettingsInSeries() && hasCustomWLWW
+                                        && Float.isFinite(curWL) && curWW > 0
+                                        && (tilePix.getWindowLevel() != curWL
+                                                || tilePix.getWindowWidth() != curWW)) {
+                                    tilePix.setWindowLevelWidth(curWL, curWW);
+                                }
+                                SwingUtilities.invokeLater(this::repaint);
+                            } finally {
+                                loadingTilePix.remove(tilePix);
+                            }
+                        });
+                    }
+                    continue;
+                }
+                if (image.getWidth() <= 0 || image.getHeight() <= 0) {
                     continue;
                 }
 
@@ -3809,20 +4114,26 @@ public class DCMView extends JPanel {
      * sendSyncMessageWLWW - WL/WW同期メッセージを送信
      */
     public void sendSyncMessageWLWW(float wl, float ww) {
-        if (!propagateSettings)
-            return;
+        sendSyncMessageWLWW(wl, ww, false);
+    }
+
+    public void sendSyncMessageWLWW(float wl, float ww, boolean isReset) {
         if (avoidRecursiveSync > 0)
             return;
 
-        if (isKeyView && is2DViewer()) {
+        if ((isKeyView || frontMost) && is2DViewer()) {
             java.util.Map<String, Object> userInfo = new java.util.HashMap<>();
             userInfo.put("sender", this);
             userInfo.put("WL", wl);
             userInfo.put("WW", ww);
+            userInfo.put("resetWLWW", isReset);
+            userInfo.put("propagateBetweenSeries", propagateSettings && !dontPropagateWLWW);
 
             // シリーズ情報も含める
             if (curDCM != null) {
                 userInfo.put("studyID", curDCM.getStudyInstanceUID());
+                userInfo.put("seriesInstanceUID", curDCM.getSeriesInstanceUID());
+                userInfo.put("modality", curDCM.getModality());
                 userInfo.put("frameOfReferenceUID", curDCM.getFrameOfReferenceUID());
             }
 
@@ -3890,35 +4201,33 @@ public class DCMView extends JPanel {
      * WLWW プリセットを適用する (HOROS-20240407準拠)
      */
     public void applyWLPreset(String presetName) {
-        if (curDCM == null)
+        if (curDCM == null || presetName == null)
             return;
 
-        float wl = 0, ww = 0;
-        String name = presetName.toLowerCase();
+        String name = presetName.trim().toLowerCase(java.util.Locale.ROOT);
 
         // 標準的なプリセット値 (CT準拠)
-        if (name.contains("bone")) {
-            wl = 300;
-            ww = 1500;
-        } else if (name.contains("lung")) {
-            wl = -600;
-            ww = 1500;
+        if (name.contains("default")) {
+            resetWLWW();
+        } else if (name.contains("full") || name.contains("dynamic")) {
+            applyFullDynamicWLWW();
+        } else if (name.contains("abdomen")) {
+            setWLWW(60, 400, true, "abdomen");
+        } else if (name.contains("bone")) {
+            setWLWW(300, 1500, true, "bone");
+        } else if (name.contains("lung") || name.contains("pulmonary")) {
+            setWLWW(-600, 1500, true, "pulmonary");
         } else if (name.contains("brain")) {
-            wl = 40;
-            ww = 80;
+            setWLWW(40, 80, true, "brain");
+        } else if (name.contains("liver")) {
+            setWLWW(40, 150, true, "liver");
+        } else if (name.contains("mediastinum")) {
+            setWLWW(40, 350, true, "mediastinum");
         } else if (name.contains("soft") || name.contains("tissue")) {
-            wl = 40;
-            ww = 400;
+            setWLWW(40, 400, true, "soft_tissue");
         } else {
-            // "Standard" or default
-            wl = curDCM.getDefaultWL();
-            ww = curDCM.getDefaultWW();
+            resetWLWW();
         }
-
-        curDCM.setWindowLevelWidth(wl, ww);
-        repaint();
-        if (propagateSettings)
-            sendSyncMessageWLWW(wl, ww);
     }
 
     public void onSyncNotification(String name, Object object, java.util.Map<String, Object> userInfo) {
@@ -3950,6 +4259,14 @@ public class DCMView extends JPanel {
 
                     boolean same3DReferenceWorld = false;
                     String myStudyId = curDCM != null ? curDCM.getStudyInstanceUID() : null;
+                    String oSeriesUID = (String) userInfo.get("seriesInstanceUID");
+                    String mySeriesUID = curDCM != null ? curDCM.getSeriesInstanceUID() : null;
+                    boolean sameSeries = oSeriesUID != null && mySeriesUID != null && oSeriesUID.equals(mySeriesUID);
+                    String oModality = (String) userInfo.get("modality");
+                    String myModality = curDCM != null ? curDCM.getModality() : null;
+                    boolean sameModality = (oModality == null || oModality.trim().isEmpty()
+                            || myModality == null || myModality.trim().isEmpty()
+                            || oModality.equalsIgnoreCase(myModality));
 
                     // 同期条件を判定 (DCMView.m 7020行目付近)
                     if (oStudyId != null && myStudyId != null && oStudyId.equals(myStudyId)) {
@@ -3963,21 +4280,30 @@ public class DCMView extends JPanel {
                         }
                     }
 
-                    // 同期処理の実行 (DCMView.m 7044行目以降)
-                    if (same3DReferenceWorld || SYNCSERIES) {
-
-                        // --- WL/WWの同期 ---
-                        if (userInfo.containsKey("WL") && userInfo.containsKey("WW")) {
-                            float wl = (float) userInfo.get("WL");
-                            float ww = (float) userInfo.get("WW");
-                            if (curDCM != null) {
-                                // 自分のWLWWと異なる場合のみ設定
-                                if (curDCM.getWindowLevel() != wl || curDCM.getWindowWidth() != ww) {
-                                    curDCM.setWindowLevelWidth(wl, ww);
-                                    repaint();
+                    // --- WL/WWの同期 (同一シリーズは常に、別シリーズはPropagate/Sync設定と同一モダリティに従う) ---
+                    if (userInfo.containsKey("WL") && userInfo.containsKey("WW")) {
+                        boolean propagateBetweenSeries = userInfo.containsKey("propagateBetweenSeries")
+                                ? Boolean.TRUE.equals(userInfo.get("propagateBetweenSeries"))
+                                : (propagateSettings && !dontPropagateWLWW);
+                        boolean shouldApplyWLWW = (sameSeries && shouldCopySettingsInSeries())
+                                || (propagateBetweenSeries && !dontPropagateWLWW && sameModality
+                                        && (same3DReferenceWorld || SYNCSERIES || syncro != syncroOFF));
+                        if (shouldApplyWLWW && curDCM != null) {
+                            if (Boolean.TRUE.equals(userInfo.get("resetWLWW"))) {
+                                resetWLWW(false);
+                            } else {
+                                float wl = (float) userInfo.get("WL");
+                                float ww = (float) userInfo.get("WW");
+                                if (curDCM.getWindowLevel() != wl || curDCM.getWindowWidth() != ww
+                                        || !this.hasCustomWLWW || this.curWL != wl || this.curWW != ww) {
+                                    setWLWW(wl, ww, false);
                                 }
                             }
                         }
+                    }
+
+                    // 同期処理の実行 (DCMView.m 7044行目以降)
+                    if (same3DReferenceWorld || SYNCSERIES) {
 
                         // --- Zoomの同期 ---
                         if (userInfo.containsKey("Zoom")) {

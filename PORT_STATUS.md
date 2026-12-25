@@ -1,9 +1,24 @@
 # OculusJJ HOROS Java Port - 実装状況サマリー
 
-> **更新日:** 2026-12-23 (シリーズ切替・DICOM画像キャッシュ最適化) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
+> **更新日:** 2026-12-25 (v0.8.4: 未読込スライススクロール暗転防止・ROI/注釈ツール i18n) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
 > **Javaソースファイル数:** 128 Javaファイル（本体109 + OpenCVブリッジ19）
 > **HOROS-20240407参照ソース:** 337 .m, 1088 .h, 205 .mm (Objective-C/Cocoa)
 > **依存関係:** dcm4che-core 5.34.1 / LWJGL 3.2.3 / SQLite JDBC 3.44.1
+
+## [2026-12-25 更新] — v0.8.4 未読込スライススクロール暗転防止・ROI/注釈ツール i18n
+
+- `DCMView.java` (`5386191`): 未読込スライスへのスクロール時に背景デコード中は直前に描画した画像をフォールバック表示し暗転を防止。`AtomicLong` 世代ガードで古い背景ロードの再描画を抑止し、EDT をブロックしていた `join(10)` を廃止。
+- `ViewerController.java` (`5386191`): スクロール方向に合わせたスライディングウィンドウ先読み `prefetchAround()` を導入。
+- `messages_en.properties` / `messages_ja.properties` (`e3217d9`): ROI・注釈ツールラベル 8 キー追加（`tools_roi.length/rect/oval/poly_closed/poly_open/angle`、`annotation.arrow/pencil`）。
+
+## [2026-12-24 更新] — CT/MRI WW/WL 同期・ImageTiling 連動・WL/WW プリセットドロップダウン修正
+
+- `DCMView.java`: Horos 準拠で `copySettingsInSeries` の既定を `true` に変更（`viewers.noPropagateInSeriesMode` とモダリティ既定除外 `CR/DR/DX/RF/XA` に対応）。ビューレベルの `curWL` / `curWW` / `hasCustomWLWW` / `activeWLWWPresetId` と `setWLWW()` / `resetWLWW()` / `applyFullDynamicWLWW()` を導入し、負の WL（肺野 `-600` 等）・バックグラウンド読込完了後・ImageTiling 全可視タイルへの即時反映（未読込タイルの重複抑止付き非同期ロード含む）に対応。`sendSyncMessageWLWW()` / `onSyncNotification()` で同一シリーズ常時同期・`dontPropagateWLWW`・同一モダリティ境界・`resetWLWW` 通知同期を実装。
+- `DicomPix.java`: `windowLevel` / `windowWidth` を `volatile` 化し、`computeBestFit()`（Full dynamic 等）で既存の `defaultWL` / `defaultWW` を上書きしないよう `defaultWW <= 0.0f` 時のみ保存する形に修正。
+- `ToolbarPanel.java` / `messages_ja.properties` / `messages_en.properties`: 2D ツールバーに Horos 準拠の WL/WW プリセットドロップダウン（`デフォルト WL & WW` / `全動的最適化` / `その他` / CT プリセット）を追加し、手動変更・リセット・スクロールと自動連動。英語のままだった `wlww_*` の日本語訳と `wlww_liver` / `wlww_mediastinum` / `wlww_soft_tissue` / `tt.wlww_preset` を両言語に追加。
+- `ViewerController.java` / `BrowserController.java` / `PreferencesController.java`: 数字キー `1`–`5`・先読みスレッド・2D メニュー（Liver/Mediastinum/Reset）を `setWLWW()` / `resetWLWW()` 経由に統一。`Don't Propagate WL&WW Between Series` と `Propagate Settings in Current Series`（`JCheckBoxMenuItem` 化）を実フラグ・シリーズ単位オーバーライドに配線し、環境設定 `viewers.noPropagateInSeriesMode` を `preferenceCombo` で永続化。
+- `Viewer3DController.java` / `MPRController.java`: 未定義のドット区切りキー（`vr.group.wlww`, `vr.wlww.other` 等）をアンダースコアキー（`vr_group_wlww`, `vr_wlww_*`）に修正し、3D の `cbWL` を文字列一致からインデックス判定に変更して日本語表示でも正常動作するよう修正。
+- `DCMViewWLWWSyncTest.java` (新規): モダリティ別既定・負 WL スクロール伝播とリセット・ImageTiling 全タイル即時更新/リセット・2 ビューア同期と異モダリティ保護・`computeBestFit()` 既定値保持・日英 WL/WW i18n キーの 7 件を追加。`./gradlew compileJava test` 全 11 テストスイート / 53 テスト合格。
 
 ## [2026-12-23 更新] — CT/MRIシリーズ切替・画像キャッシュ最適化
 
@@ -91,7 +106,7 @@
 
 ### 残タスク（次フェーズ候補）
 - `viewers.keepClutBars`（CLUT Bar retention）— 前提の CLUT Bar 描画本体が未実装のため、CLUT Bar 機能実装時に併せて接続
-- `DicomView` の `Liver` / `Mediastinum` WL/WW プリセット値（HOROS `WLWW3` 相当、現在は `applyWLPreset` の既定値にフォールバック）
+- ~~`DicomView` の `Liver` / `Mediastinum` WL/WW プリセット値~~ ✅ 2026-12-24 対応済（`DCMView.applyWLPreset()` / 2D メニュー / `ToolbarPanel` プリセットに追加）
 
 ### [2026-11-05 更新] — Hanging Protocol Comparative 詳細表示（`hanging.previousSeriesMode` 対応）
 

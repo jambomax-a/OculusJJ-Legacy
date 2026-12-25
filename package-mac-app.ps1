@@ -1,7 +1,8 @@
 # package-mac-app.ps1 - Package OculusJJ-Legacy into a standalone macOS .app bundle
 param(
     [switch]$SkipBuild,
-    [switch]$IncludeJRE = $true
+    [switch]$IncludeJRE = $true,
+    [string]$Version = "0.8.4"
 )
 
 $ErrorActionPreference = "Stop"
@@ -81,9 +82,9 @@ $InfoPlist = @"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>$Version</string>
     <key>CFBundleVersion</key>
-    <string>1.0.0</string>
+    <string>$Version</string>
     <key>LSMinimumSystemVersion</key>
     <string>10.9</string>
     <key>NSHighResolutionCapable</key>
@@ -176,14 +177,18 @@ if ($IncludeJRE) {
 
 # 6. 配布用アーカイブの作成 (Unix実行権限・シンボリックリンクを保持)
 Write-Host "[4/4] Creating distribution archives with Unix permissions..." -ForegroundColor Yellow
+$VersionedZipPath = Join-Path $OutputDir "OculusJJ-Legacy-v$Version-macOS.zip"
+$VersionedTarPath = Join-Path $OutputDir "OculusJJ-Legacy-v$Version-macOS.tar.gz"
 $ZipPath = Join-Path $OutputDir "OculusJJ-Legacy-macOS.zip"
 $TarPath = Join-Path $OutputDir "OculusJJ-Legacy-macOS.tar.gz"
+if (Test-Path $VersionedZipPath) { Remove-Item -Force $VersionedZipPath }
+if (Test-Path $VersionedTarPath) { Remove-Item -Force $VersionedTarPath }
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 if (Test-Path $TarPath) { Remove-Item -Force $TarPath }
 
 $ArchiveScript = Join-Path $RootDir "scripts\package_mac_archives.py"
 $IconsDir = Join-Path $RootDir "src\main\resources\icons"
-$PyArgs = @($ArchiveScript, "--app-dir", $AppDir, "--tar-gz", $TarPath, "--zip", $ZipPath)
+$PyArgs = @($ArchiveScript, "--app-dir", $AppDir, "--tar-gz", $VersionedTarPath, "--zip", $VersionedZipPath)
 if (Test-Path $IconsDir) {
     $PyArgs += @("--icons-dir", $IconsDir)
 }
@@ -194,10 +199,14 @@ if ($IncludeJRE -and (Test-Path (Join-Path $OutputDir "temurin8_jre_mac.tar.gz")
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to create macOS archives with Unix permissions (exit code $LASTEXITCODE)"
 }
+Copy-Item -Force $VersionedZipPath $ZipPath
+Copy-Item -Force $VersionedTarPath $TarPath
 
 Write-Host "==========================================" -ForegroundColor Green
-Write-Host " Build Complete!                          " -ForegroundColor Green
+Write-Host " Build Complete! (v$Version)              " -ForegroundColor Green
 Write-Host " Output: $AppDir" -ForegroundColor Green
-Write-Host " Archive: $ZipPath" -ForegroundColor Green
-Write-Host " Tarball: $(Join-Path $OutputDir 'OculusJJ-Legacy-macOS.tar.gz')" -ForegroundColor Green
+Write-Host " Archive: $VersionedZipPath" -ForegroundColor Green
+Write-Host " Tarball: $VersionedTarPath" -ForegroundColor Green
+Write-Host " Legacy Archive: $ZipPath" -ForegroundColor Green
+Write-Host " Legacy Tarball: $TarPath" -ForegroundColor Green
 Write-Host "==========================================" -ForegroundColor Green

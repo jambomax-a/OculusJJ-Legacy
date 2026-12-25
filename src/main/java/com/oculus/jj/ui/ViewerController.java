@@ -158,38 +158,27 @@ public class ViewerController extends JFrame {
                                         } else if (keyCode == java.awt.event.KeyEvent.VK_1) {
                                             // Horos: '1' is Brain (WL: 40, WW: 80)
                                             if (view.getCurDCM() != null) {
-                                                view.getCurDCM().setWindowLevelWidth(40, 80);
-                                                view.sendSyncMessageWLWW(40, 80);
-                                                view.repaint();
+                                                view.setWLWW(40, 80, true, "brain");
                                             }
                                         } else if (keyCode == java.awt.event.KeyEvent.VK_2) {
                                             // Horos: '2' is Bone (WL: 300, WW: 1500)
                                             if (view.getCurDCM() != null) {
-                                                view.getCurDCM().setWindowLevelWidth(300, 1500);
-                                                view.sendSyncMessageWLWW(300, 1500);
-                                                view.repaint();
+                                                view.setWLWW(300, 1500, true, "bone");
                                             }
                                         } else if (keyCode == java.awt.event.KeyEvent.VK_3) {
                                             // Horos: '3' is Lung (WL: -600, WW: 1500)
                                             if (view.getCurDCM() != null) {
-                                                view.getCurDCM().setWindowLevelWidth(-600, 1500);
-                                                view.sendSyncMessageWLWW(-600, 1500);
-                                                view.repaint();
+                                                view.setWLWW(-600, 1500, true, "pulmonary");
                                             }
                                         } else if (keyCode == java.awt.event.KeyEvent.VK_4) {
                                             // Horos: '4' is Soft Tissue (WL: 40, WW: 400)
                                             if (view.getCurDCM() != null) {
-                                                view.getCurDCM().setWindowLevelWidth(40, 400);
-                                                view.sendSyncMessageWLWW(40, 400);
-                                                view.repaint();
+                                                view.setWLWW(40, 400, true, "soft_tissue");
                                             }
                                         } else if (keyCode == java.awt.event.KeyEvent.VK_5) {
                                             // Horos: '5' is Reset
                                             if (view.getCurDCM() != null) {
-                                                view.getCurDCM().resetWLWW();
-                                                view.sendSyncMessageWLWW(view.getCurDCM().getWindowLevel(),
-                                                        view.getCurDCM().getWindowWidth());
-                                                view.repaint();
+                                                view.resetWLWW();
                                             }
                                         } else if (keyCode == java.awt.event.KeyEvent.VK_W) {
                                             DCMView.currentTool = DCMView.ToolMode.tWLWW;
@@ -265,6 +254,7 @@ public class ViewerController extends JFrame {
     private volatile boolean matrixPreviewBuilt = false;
     private volatile String matrixStudyUID = null;
     private final java.util.concurrent.atomic.AtomicLong matrixBuildGeneration = new java.util.concurrent.atomic.AtomicLong(0);
+    private final java.util.concurrent.atomic.AtomicLong prefetchGeneration = new java.util.concurrent.atomic.AtomicLong(0);
 
     /**
      * スタディが折りたたまれているか確認
@@ -502,6 +492,81 @@ public class ViewerController extends JFrame {
         return new int[] { start, end };
     }
 
+    /**
+     * 現在スライス周囲の先読み順序を生成する。
+     * スクロール方向側を先にロードすることで、連続スクロール時の暗転を抑える。
+     */
+    static java.util.List<Integer> buildPrefetchOrder(int center, int size, int radius, int direction) {
+        java.util.List<Integer> order = new java.util.ArrayList<>();
+        if (size <= 1 || radius <= 0) {
+            return order;
+        }
+        int safeCenter = Math.max(0, Math.min(center, size - 1));
+        int[] range = getPrefetchRange(safeCenter, size, radius);
+        int start = range[0];
+        int end = range[1];
+        if (direction >= 0) {
+            for (int i = safeCenter + 1; i < end; i++) {
+                order.add(i);
+            }
+            for (int i = safeCenter - 1; i >= start; i--) {
+                order.add(i);
+            }
+        } else {
+            for (int i = safeCenter - 1; i >= start; i--) {
+                order.add(i);
+            }
+            for (int i = safeCenter + 1; i < end; i++) {
+                order.add(i);
+            }
+        }
+        return order;
+    }
+
+    /**
+     * 現在位置の前後を非同期で先読みする（世代番号で古いスクロール位置の先読みを中断）。
+     */
+    public void prefetchAround(int center, int direction) {
+        final int PREFETCH_RADIUS = 12;
+        final long gen = prefetchGeneration.incrementAndGet();
+        backgroundLoader.submit(() -> {
+            if (gen != prefetchGeneration.get()) {
+                return;
+            }
+            java.util.List<DicomPix> flat = new java.util.ArrayList<>();
+            synchronized (pixList) {
+                for (java.util.List<DicomPix> row : pixList) {
+                    if (row != null) {
+                        flat.addAll(row);
+                    }
+                }
+            }
+            java.util.List<Integer> order = buildPrefetchOrder(center, flat.size(), PREFETCH_RADIUS, direction);
+            for (int idx : order) {
+                if (gen != prefetchGeneration.get()) {
+                    return;
+                }
+                DicomPix pix = flat.get(idx);
+                if (pix != null && pix.getBufferedImageNoLoad() == null) {
+                    pix.loadImage();
+                    if (imageView != null && imageView.shouldCopySettingsInSeries()
+                            && imageView.hasCustomWLWW()
+                            && Float.isFinite(imageView.getCurWL())
+                            && imageView.getCurWW() > 0) {
+                        float targetWL = imageView.getCurWL();
+                        float targetWW = imageView.getCurWW();
+                        if (pix.getWindowLevel() != targetWL || pix.getWindowWidth() != targetWW) {
+                            pix.setWindowLevelWidth(targetWL, targetWW);
+                        }
+                    }
+                    if (imageView != null && pix == imageView.getCurDCM()) {
+                        SwingUtilities.invokeLater(imageView::repaint);
+                    }
+                }
+            }
+        });
+    }
+
     public void startLoadImageThread() {
         backgroundLoader.submit(() -> {
             // 現在の画像を最優先でロード
@@ -512,29 +577,8 @@ public class ViewerController extends JFrame {
 
             // 全スライスを一度に保持せず、現在位置の前後だけを限定して先読みする。
             // DicomPixはDicomImageにキャッシュされるため、スクロールやシリーズ再表示でも再利用できる。
-            final int PREFETCH_RADIUS = 12;
             int center = imageView != null ? imageView.getCurImage() : 0;
-            java.util.List<DicomPix> flat = new java.util.ArrayList<>();
-            synchronized (pixList) {
-                for (java.util.List<DicomPix> row : pixList) {
-                    if (row != null) {
-                        flat.addAll(row);
-                    }
-                }
-            }
-
-            int[] prefetchRange = getPrefetchRange(center, flat.size(), PREFETCH_RADIUS);
-            for (int i = prefetchRange[0]; i < prefetchRange[1]; i++) {
-                DicomPix pix = flat.get(i);
-                if (pix != null && pix.getBufferedImageNoLoad() == null) {
-                    pix.loadImage();
-                }
-            }
-
-            SwingUtilities.invokeLater(() -> {
-                if (imageView != null)
-                    imageView.repaint();
-            });
+            prefetchAround(center, 1);
         });
     }
 

@@ -50,4 +50,24 @@ class DCMViewScrollThroughSeriesTest {
         org.junit.jupiter.api.Assertions.assertArrayEquals(new int[] { 0, 0 },
                 ViewerController.getPrefetchRange(0, 0, 12));
     }
+
+    @Test
+    void prefetchOrderPrioritizesScrollDirectionAndClampsBounds() {
+        org.junit.jupiter.api.Assertions.assertEquals(
+                java.util.Arrays.asList(6, 7, 8, 4, 3, 2),
+                ViewerController.buildPrefetchOrder(5, 10, 3, 1));
+        org.junit.jupiter.api.Assertions.assertEquals(
+                java.util.Arrays.asList(4, 3, 2, 6, 7, 8),
+                ViewerController.buildPrefetchOrder(5, 10, 3, -1));
+        org.junit.jupiter.api.Assertions.assertEquals(
+                java.util.Arrays.asList(1, 2, 3),
+                ViewerController.buildPrefetchOrder(0, 4, 3, 1));
+        org.junit.jupiter.api.Assertions.assertEquals(
+                java.util.Arrays.asList(2, 1, 0),
+                ViewerController.buildPrefetchOrder(3, 4, 3, -1));
+        org.junit.jupiter.api.Assertions.assertTrue(
+                ViewerController.buildPrefetchOrder(0, 1, 12, 1).isEmpty());
+        org.junit.jupiter.api.Assertions.assertTrue(
+                ViewerController.buildPrefetchOrder(0, 0, 12, 1).isEmpty());
+    }
 }

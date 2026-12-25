@@ -1055,7 +1055,8 @@ public class PreferencesController extends JFrame {
                 LanguageManager.get("prefs.v.zoom_horizontal", "Zoom with horizontal scrollwheel")));
         JPanel npRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 2));
         npRow.add(new JLabel(LanguageManager.get("prefs.v.no_propagate", "No 'Propagate settings in series' for:")));
-        npRow.add(new JComboBox<>(new String[] { "Modalities", "All", "None" }));
+        npRow.add(preferenceCombo("viewers.noPropagateInSeriesMode", 0,
+                new String[] { "Modalities", "All", "None" }));
         miscLeft.add(npRow);
         miscLeft.add(ck("viewers.nextPrevAll", true, LanguageManager.get("prefs.v.nextprev_all",
                 "Apply Next/Previous Series button to all opened viewers")));
