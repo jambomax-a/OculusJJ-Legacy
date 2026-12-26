@@ -178,9 +178,11 @@ public class CPURaycastRenderer {
 
         int[] pixels = new int[width * height];
         float aspect = (float) width / height;
-        // HOROS-20240407準拠: GPUと同一の正射影スケールを使用 (size = 0.5f / zoom)
-        // 透視投影では 45度 FOV (tan(22.5deg)) を使用
-        float projScale = isPerspective ? (float) Math.tan(Math.toRadians(22.5)) : 0.5f;
+        // GPU (GLViewer3D.paintGL) と同一の投影パラメータを使用:
+        // - 正射影: orthographic(-0.5/zoom * aspect, 0.5/zoom * aspect, -0.5/zoom, 0.5/zoom, ...)
+        // - 透視投影: perspective(45deg, aspect, ...) + translate(0, 0, -1.2/zoom)
+        float fovTan = (float) Math.tan(Math.toRadians(22.5));
+        float orthoHalfH = 0.5f / zoom;
 
         float camZVal = 1.2f / zoom;
         float[] rot = multiplyMatrix(rotateMatrix(rotateY, 0, 1, 0), rotateMatrix(rotateX, 1, 0, 0));
@@ -197,21 +199,34 @@ public class CPURaycastRenderer {
         float camStartY = ry / voxScaleY + 0.5f;
         float camStartZ = rz / voxScaleZ + 0.5f;
 
+        // 正射影時の平行レイ方向は全ピクセル共通なのでループ外で1回だけ計算
+        float[] orthoVModel = transformDirTranspose(rot, 0.0f, 0.0f, -1.0f);
+        float orthoDirX = orthoVModel[0] / voxScaleX;
+        float orthoDirY = orthoVModel[1] / voxScaleY;
+        float orthoDirZ = orthoVModel[2] / voxScaleZ;
+        float orthoLen = (float) Math.sqrt(orthoDirX * orthoDirX + orthoDirY * orthoDirY + orthoDirZ * orthoDirZ);
+        if (orthoLen > 0) {
+            orthoDirX /= orthoLen;
+            orthoDirY /= orthoLen;
+            orthoDirZ /= orthoLen;
+        }
+        final float[] orthoRayDir = new float[] { orthoDirX, orthoDirY, orthoDirZ };
+
         java.util.stream.IntStream.range(0, height).parallel().forEach(py -> {
             for (int px = 0; px < width; px++) {
-                // GPU orthographicと同一のNDC計算: size = 0.5f/zoom
-                // 透視投影では fovFactor * aspect, 正射影では projScale * aspect
-                float ndcX = (2.0f * px / width - 1.0f) * aspect * projScale / zoom;
-                float ndcY = (1.0f - 2.0f * py / height) * projScale / zoom;
-
                 float rayStartX, rayStartY, rayStartZ;
-                float[] rayDir = new float[3];
+                float[] rayDir;
 
                 if (isPerspective) {
+                    // 透視投影: zoom は camZVal (= 1.2 / zoom) 側のみに適用する
+                    float ndcX = (2.0f * px / width - 1.0f) * aspect * fovTan;
+                    float ndcY = (1.0f - 2.0f * py / height) * fovTan;
                     float[] vModel = transformDirTranspose(rot, ndcX, ndcY, -1.0f);
-                    rayDir[0] = vModel[0] / voxScaleX;
-                    rayDir[1] = vModel[1] / voxScaleY;
-                    rayDir[2] = vModel[2] / voxScaleZ;
+                    rayDir = new float[] {
+                            vModel[0] / voxScaleX,
+                            vModel[1] / voxScaleY,
+                            vModel[2] / voxScaleZ
+                    };
                     float len = (float) Math
                             .sqrt(rayDir[0] * rayDir[0] + rayDir[1] * rayDir[1] + rayDir[2] * rayDir[2]);
                     if (len > 0) {
@@ -223,22 +238,17 @@ public class CPURaycastRenderer {
                     rayStartY = camStartY;
                     rayStartZ = camStartZ;
                 } else {
-                    // HOROS-20240407準拠: GPUと同じく視点からの透視レイを使用 (正射影行列だがレイ生成は視点原点から)
-                    // GPUシェーダーは uCamPos から vTex へのレイを飛ばすため、正射影モードでも視点原点からのレイになる
-                    float[] vModel = transformDirTranspose(rot, ndcX, ndcY, -1.0f);
-                    rayDir[0] = vModel[0] / voxScaleX;
-                    rayDir[1] = vModel[1] / voxScaleY;
-                    rayDir[2] = vModel[2] / voxScaleZ;
-                    float len = (float) Math
-                            .sqrt(rayDir[0] * rayDir[0] + rayDir[1] * rayDir[1] + rayDir[2] * rayDir[2]);
-                    if (len > 0) {
-                        rayDir[0] /= len;
-                        rayDir[1] /= len;
-                        rayDir[2] /= len;
-                    }
-                    rayStartX = camStartX;
-                    rayStartY = camStartY;
-                    rayStartZ = camStartZ;
+                    // 正射影: GPU orthographic() と一致する平行レイ
+                    float vx = (2.0f * px / width - 1.0f) * aspect * orthoHalfH;
+                    float vy = (1.0f - 2.0f * py / height) * orthoHalfH;
+                    float ox_view = vx - offsetX;
+                    float oy_view = vy - offsetY;
+                    float oz_view = camZVal - offsetZ;
+                    float[] oModel = transformDirTranspose(rot, ox_view, oy_view, oz_view);
+                    rayStartX = oModel[0] / voxScaleX + 0.5f;
+                    rayStartY = oModel[1] / voxScaleY + 0.5f;
+                    rayStartZ = oModel[2] / voxScaleZ + 0.5f;
+                    rayDir = orthoRayDir;
                 }
 
                 pixels[py * width + px] = castRay(rayStartX, rayStartY, rayStartZ, rayDir);

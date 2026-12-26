@@ -10471,20 +10471,24 @@ public class BrowserController extends JFrame {
         String msg = "<html>" +
                 "<h3>Mouse Controls</h3>" +
                 "<b>[2D Viewer]</b><br>" +
-                "- Left Drag: Window Level / Width (WL/WW)<br>" +
-                "- Right Drag / Ctrl+Drag: Zoom<br>" +
-                "- Middle Drag / Shift+Drag: Pan<br>" +
-                "- Scroll Wheel: Change Image/Slice<br><br>" +
+                "- Left Drag: Active Tool (default: Window Level / Width)<br>" +
+                "- Right Drag: <b>Adjust WL/WW (Brightness/Contrast)</b><br>" +
+                "- Middle Drag / Ctrl + Left Drag: <b>Pan (Parallel Move)</b><br>" +
+                "- Alt + Left Drag: <b>Zoom</b><br>" +
+                "- Scroll Wheel: Change Image/Slice<br>" +
+                "- Double Click: Reset WL/WW<br><br>" +
                 "<b>[3D Viewer]</b><br>" +
-                "- Left Drag: Rotate (when rotate tool is active)<br>" +
+                "- Left Drag: Active 3D Tool (default: Rotate)<br>" +
                 "- Right Drag: <b>Adjust WL/WW (Brightness/Contrast)</b><br>" +
                 "- Middle Drag (Wheel Click): <b>Pan (Parallel Move)</b><br>" +
-                "- Shift + Left Drag / Scroll Wheel: <b>Zoom (Magnify/Minify)</b><br><br>" +
+                "- Shift/Ctrl + Left Drag / Scroll Wheel: <b>Zoom (Magnify/Minify)</b><br><br>" +
                 "<h3>Keyboard Shortcuts</h3>" +
-                "- [R]: Reset to Initial View<br>" +
-                "- [Shift+R]: Revert Series<br>" +
-                "- [Delete]: Delete selected ROI<br>" +
-                "- [Arrow Keys]: Navigate Studies/Images<br>" +
+                "- [1]-[4]: CT WL/WW Presets (Brain/Bone/Lung/Soft Tissue)<br>" +
+                "- [5]: Reset WL/WW<br>" +
+                "- [H] / [V]: Flip Horizontal / Vertical<br>" +
+                "- [Tab]: Cycle Annotations<br>" +
+                "- [Delete] / [Backspace]: Delete selected ROI<br>" +
+                "- [Arrow Keys]: Navigate Images / Zoom<br>" +
                 "</html>";
         JOptionPane.showMessageDialog(this, msg, "Shortcuts & Mouse Controls", JOptionPane.INFORMATION_MESSAGE);
     }
