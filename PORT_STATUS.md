@@ -1,9 +1,17 @@
 # OculusJJ HOROS Java Port - 実装状況サマリー
 
-> **更新日:** 2026-12-25 (v0.8.4: 未読込スライススクロール暗転防止・ROI/注釈ツール i18n) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
+> **更新日:** 2026-12-26 (v0.8.5: LWJGL 3.4.2・3D 正射影レイ GPU/CPU 一致・3D i18n) | **最終ビルド:** BUILD SUCCESSFUL (dcm4che-core 5.34.1)
 > **Javaソースファイル数:** 128 Javaファイル（本体109 + OpenCVブリッジ19）
 > **HOROS-20240407参照ソース:** 337 .m, 1088 .h, 205 .mm (Objective-C/Cocoa)
 > **依存関係:** dcm4che-core 5.34.1 / LWJGL 3.2.3 / SQLite JDBC 3.44.1
+
+## [2026-12-26 更新] — v0.8.5 LWJGL 3.4.2・3D 正射影レイ GPU/CPU 一致・3D i18n
+
+- `build.gradle.kts` (`1a2d764`, `f9e858b`): LWJGL `3.2.3` → `3.3.4` → `3.4.2`、`lwjgl3-awt` `0.1.8` → `0.2.5` へアップグレード。
+- `GLViewer3D.java` (`f9e858b`, `acb8b8a`): GPU 描画失敗時に CPU レンダラへフォールバック（ピクセルフォーマットエラー以外も対象）、CPU 描画をバイリニア拡大。フラグメントシェーダに `uPerspective` / `uOrthoRayDir` ユニフォームを追加し、正射影時はカメラ原点からの透視レイではなく CPU 側と一致する平行レイを使用。
+- `CPURaycastRenderer.java` (`6332bfd`): 正射影モードで `GLViewer3D` の `orthographic()` と一致する平行レイを使用（方向はループ外で1回だけ計算）、透視投影のズームはカメラ距離側のみに適用。
+- `Viewer3DController.java` (`f9e858b`, `6332bfd`): GL ビューアを表示・フォーカスするのは VIEW モードのみに限定、ドット区切り i18n キーをアンダースコア形式に修正、3D ツールボタン（`vr_tool_*`）と「3D Mode」メニュー（`v3d.mode_menu`）をローカライズ、日本語の `vr_bestRendering` を「最高画質」に翻訳。
+- `BrowserController.java` (`f9e858b`): ショートカット／マウス操作ヘルプ文言の更新。
 
 ## [2026-12-25 更新] — v0.8.4 未読込スライススクロール暗転防止・ROI/注釈ツール i18n
 

@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "com.oculus"
-version = "0.8.4"
+version = "0.8.5"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_1_8
@@ -123,7 +123,7 @@ tasks.register<Exec>("distLinux") {
 
 tasks.register<Tar>("distLinuxTar") {
     dependsOn("distLinux")
-    archiveBaseName = "OculusJJ-0.8.4-linux-x64"
+    archiveBaseName = "OculusJJ-0.8.5-linux-x64"
     archiveVersion = ""
     compression = Compression.GZIP
     from("build/linux-dist")

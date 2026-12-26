@@ -1,8 +1,8 @@
-# package-mac-app.ps1 - Package OculusJJ-Legacy into a standalone macOS .app bundle
+﻿# package-mac-app.ps1 - Package OculusJJ-Legacy into a standalone macOS .app bundle
 param(
     [switch]$SkipBuild,
     [switch]$IncludeJRE = $true,
-    [string]$Version = "0.8.4"
+    [string]$Version = "0.8.5"
 )
 
 $ErrorActionPreference = "Stop"
